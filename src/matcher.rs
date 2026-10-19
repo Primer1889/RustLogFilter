@@ -49,6 +49,15 @@ impl Matcher {
             .map(|hit| (hit.start(), hit.end()))
             .collect()
     }
+
+    /// 这一行里的命中次数。排除模式下为 0。
+    pub fn hit_count(&self, line: &str) -> usize {
+        if self.invert {
+            0
+        } else {
+            self.regex.find_iter(line).count()
+        }
+    }
 }
 
 /// 未显式指定时：字面量忽略大小写，正则区分大小写。

@@ -31,6 +31,17 @@ struct LogApp {
     pattern: String,
     find: String,
     find_matcher: Option<Matcher>,
+    /// 当前高亮命中在结果列表中的行。`None` 表示下一次从窗口里的当前行开始。
+    find_row: Option<usize>,
+    find_jump: Option<usize>,
+    find_query: u64,
+    find_total: Option<u64>,
+    /// `before[i]` 是第 i 行之前已经出现的高亮次数。
+    find_before: Vec<u32>,
+    find_count_dirty: bool,
+    find_count_at: Instant,
+    find_count_rx: Option<Receiver<FindCountDone>>,
+    visible_row: usize,
     regex: bool,
     invert: bool,
     case_sensitive: bool,
@@ -99,6 +110,13 @@ struct FilterOutput {
     matcher: Matcher,
 }
 
+struct FindCountDone {
+    id: u64,
+    stamp: u64,
+    total: u32,
+    before: Vec<u32>,
+}
+
 impl LogApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
@@ -107,6 +125,15 @@ impl LogApp {
             pattern: String::new(),
             find: String::new(),
             find_matcher: None,
+            find_row: None,
+            find_jump: None,
+            find_query: 0,
+            find_total: None,
+            find_before: Vec::new(),
+            find_count_dirty: false,
+            find_count_at: Instant::now(),
+            find_count_rx: None,
+            visible_row: 0,
             regex: false,
             invert: false,
             case_sensitive: false,
@@ -139,6 +166,9 @@ impl LogApp {
     fn set_rows(&mut self, rows: Rows) {
         self.rows = rows;
         self.rows_stamp = self.rows_stamp.wrapping_add(1);
+        self.find_row = None;
+        self.find_jump = None;
+        self.mark_find_count();
     }
 
     fn mark_dirty(&mut self) {
@@ -147,11 +177,82 @@ impl LogApp {
     }
 
     fn sync_find(&mut self) {
+        self.find_row = None;
+        self.find_jump = None;
         if self.find.is_empty() {
             self.find_matcher = None;
+            self.find_count_dirty = false;
+            self.find_total = None;
+            self.find_before.clear();
             return;
         }
-        self.find_matcher = Matcher::new(&self.find, SearchKind::Literal, self.case_sensitive, false).ok();
+        self.find_matcher =
+            Matcher::new(&self.find, SearchKind::Literal, self.case_sensitive, false).ok();
+        self.mark_find_count();
+    }
+
+    fn mark_find_count(&mut self) {
+        self.find_total = None;
+        self.find_before.clear();
+        self.find_count_dirty = self.find_matcher.is_some() && self.doc.is_some();
+        self.find_count_at = Instant::now();
+    }
+
+    fn request_find_count(&mut self) {
+        self.find_count_dirty = false;
+        let Some(doc) = self.doc.clone() else {
+            return;
+        };
+        let Some(matcher) = self.find_matcher.clone() else {
+            return;
+        };
+        self.find_query += 1;
+        let id = self.find_query;
+        let stamp = self.rows_stamp;
+        let rows = self.rows.clone();
+        let count = self.row_count();
+        let (tx, rx) = mpsc::channel();
+        self.find_count_rx = Some(rx);
+        thread::spawn(move || {
+            let mut before = Vec::with_capacity(count);
+            let mut total = 0u32;
+            for index in 0..count {
+                before.push(total);
+                if let Some((line, _)) = row_of(&rows, index) {
+                    let hits = matcher.hit_count(doc.line(line as usize).as_ref()) as u32;
+                    total = total.saturating_add(hits);
+                }
+            }
+            let _ = tx.send(FindCountDone {
+                id,
+                stamp,
+                total,
+                before,
+            });
+        });
+    }
+
+    /// 在当前结果里循环跳到下一处或上一处高亮，并记下来要滚到哪一行。
+    fn cycle_find(&mut self, forward: bool) {
+        let Some(matcher) = self.find_matcher.clone() else {
+            return;
+        };
+        let Some(doc) = self.doc.clone() else {
+            return;
+        };
+        let count = self.row_count();
+        let start = match (forward, self.find_row) {
+            (true, Some(row)) => row.wrapping_add(1),
+            (false, Some(row)) => row.wrapping_add(count.saturating_sub(1)),
+            (_, None) => self.visible_row,
+        };
+        let hit = step_hit(count, start, forward, |index| {
+            self.row_at(index).is_some_and(|(line, _)| {
+                matcher.keeps(doc.line(line as usize).as_ref())
+            })
+        });
+        self.find_row = hit;
+        self.find_jump = hit;
     }
 
     fn open_dialog(&mut self) {
@@ -302,11 +403,24 @@ impl LogApp {
             }
         }
 
+        if let Some(rx) = &self.find_count_rx {
+            if let Ok(done) = rx.try_recv() {
+                if done.id == self.find_query && done.stamp == self.rows_stamp {
+                    self.find_total = Some(done.total as u64);
+                    self.find_before = done.before;
+                }
+            }
+        }
+
         if self.inputs_dirty && self.dirty_at.elapsed() >= Duration::from_millis(120) {
             self.inputs_dirty = false;
             self.request_filter();
         }
-        if self.loading || self.filtering || self.inputs_dirty {
+        if self.find_count_dirty && self.find_count_at.elapsed() >= Duration::from_millis(120) {
+            self.request_find_count();
+        }
+        let counting = self.find_matcher.is_some() && self.find_total.is_none();
+        if self.loading || self.filtering || self.inputs_dirty || self.find_count_dirty || counting {
             ctx.request_repaint_after(Duration::from_millis(40));
         }
     }
@@ -351,11 +465,19 @@ impl LogApp {
             ui.label("高亮");
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.find)
-                    .hint_text("在当前结果里标出，不隐藏行")
+                    .hint_text("在当前结果里标出。回车跳到下一处")
                     .desired_width(f32::INFINITY),
             );
             if response.changed() {
                 self.sync_find();
+            }
+            let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let shift = ui.input(|input| input.modifiers.shift);
+            if response.lost_focus() && enter && !shift && !self.find.is_empty() {
+                response.request_focus();
+                self.cycle_find(true);
+            } else if response.has_focus() && enter && shift && !self.find.is_empty() {
+                self.cycle_find(false);
             }
         });
 
@@ -406,6 +528,19 @@ impl LogApp {
                 }
                 if self.filtering {
                     status.push_str("，正在过滤…");
+                }
+                if self.find_matcher.is_some() {
+                    match self.find_total {
+                        None => status.push_str("，高亮统计中…"),
+                        Some(total) => {
+                            if let Some(at) = find_position(&self.find_before, total, self.find_row)
+                            {
+                                status.push_str(&format!("，高亮 {at}/{total}"));
+                            } else {
+                                status.push_str(&format!("，高亮 {total} 处"));
+                            }
+                        }
+                    }
                 }
                 ui.colored_label(egui::Color32::from_rgb(224, 161, 90), status);
             }
@@ -541,6 +676,10 @@ impl LogApp {
             .as_ref()
             .map(|layout| row_at_y(&layout.prefix, viewport.min.y))
             .unwrap_or(0);
+        self.visible_row = start;
+        if let Some(row) = self.find_jump.take() {
+            self.scroll_row_to_top(ui, row);
+        }
         let mut y = self
             .wrap
             .as_ref()
@@ -554,6 +693,16 @@ impl LogApp {
             let (galley, number, indent, text_x) = self.row_galleys(ui, index);
             let height = galley.size().y + ROW_GAP;
             let top = content_top + y;
+            if self.find_row == Some(index) {
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(left, top),
+                        egui::vec2(ui.max_rect().width(), (height - ROW_GAP).max(1.0)),
+                    ),
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(86, 196, 214, 40),
+                );
+            }
             let mut x = left;
             if indent {
                 x += INDENT;
@@ -636,6 +785,26 @@ impl LogApp {
                 0.0
             };
         (galley, number, indent, text_x)
+    }
+
+    fn scroll_row_to_top(&self, ui: &egui::Ui, row: usize) {
+        let Some(layout) = &self.wrap else {
+            return;
+        };
+        if row + 1 >= layout.prefix.len() {
+            return;
+        }
+        let y = layout.prefix[row];
+        let height = (layout.prefix[row + 1] - y).max(layout.row_height);
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(ui.max_rect().left(), ui.max_rect().top() + y),
+            egui::vec2(1.0, height),
+        );
+        ui.scroll_to_rect_animation(
+            rect,
+            Some(egui::Align::TOP),
+            egui::style::ScrollAnimation::none(),
+        );
     }
 
     fn note_height(&mut self, index: usize, height: f32) {
@@ -810,6 +979,38 @@ fn row_of(rows: &Rows, index: usize) -> Option<(u32, bool)> {
     }
 }
 
+/// 当前行上的第一处高亮是第几次匹配。这一行没有高亮时返回 `None`。
+fn find_position(before: &[u32], total: u64, row: Option<usize>) -> Option<u64> {
+    let row = row?;
+    let prev = *before.get(row)? as u64;
+    let next = before.get(row + 1).map(|count| *count as u64).unwrap_or(total);
+    (next > prev).then_some(prev + 1)
+}
+
+/// 从 `start` 起按方向查找，走完一圈后回到开头。
+fn step_hit(
+    count: usize,
+    start: usize,
+    forward: bool,
+    mut hit: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let start = start % count;
+    for step in 0..count {
+        let index = if forward {
+            (start + step) % count
+        } else {
+            (start + count - step) % count
+        };
+        if hit(index) {
+            return Some(index);
+        }
+    }
+    None
+}
+
 fn row_at_y(prefix: &[f32], y: f32) -> usize {
     if prefix.len() < 2 {
         return 0;
@@ -898,7 +1099,7 @@ fn load_fonts(ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::{mark_spans, row_at_y, visual_line_count, Mark};
+    use super::{find_position, mark_spans, row_at_y, step_hit, visual_line_count, Mark};
 
     #[test]
     fn wraps_a_line_that_does_not_fit() {
@@ -921,6 +1122,25 @@ mod tests {
                 (6, 8, Mark::Plain),
             ]
         );
+    }
+
+    #[test]
+    fn find_position_is_the_first_hit_on_the_current_row() {
+        let before = [0, 2, 2, 2];
+        assert_eq!(find_position(&before, 5, Some(0)), Some(1));
+        assert_eq!(find_position(&before, 5, Some(1)), None);
+        assert_eq!(find_position(&before, 5, Some(3)), Some(3));
+        assert_eq!(find_position(&before, 5, None), None);
+    }
+
+    #[test]
+    fn find_next_wraps_around_the_result_list() {
+        let hits = [false, true, false, true];
+        assert_eq!(step_hit(4, 0, true, |index| hits[index]), Some(1));
+        assert_eq!(step_hit(4, 2, true, |index| hits[index]), Some(3));
+        assert_eq!(step_hit(4, 4, true, |index| hits[index]), Some(1));
+        assert_eq!(step_hit(4, 0, false, |index| hits[index]), Some(3));
+        assert_eq!(step_hit(0, 0, true, |_| true), None);
     }
 
     #[test]
