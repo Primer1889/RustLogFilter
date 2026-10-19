@@ -29,6 +29,7 @@ pub fn run() -> eframe::Result<()> {
 
 struct LogApp {
     pattern: String,
+    exclude: String,
     find: String,
     find_matcher: Option<Matcher>,
     /// 当前高亮命中在结果列表中的行。`None` 表示下一次从窗口里的当前行开始。
@@ -53,6 +54,8 @@ struct LogApp {
     doc: Option<Arc<Document>>,
     doc_id: u64,
     file_name: String,
+    /// 查找过滤之后、去掉之前的结果。
+    base_rows: Rows,
     rows: Rows,
     matched: u64,
     matcher: Option<Matcher>,
@@ -62,6 +65,11 @@ struct LogApp {
     loading: bool,
     inputs_dirty: bool,
     dirty_at: Instant,
+    exclude_dirty: bool,
+    exclude_at: Instant,
+    exclude_id: u64,
+    exclude_rx: Option<Receiver<ExcludeDone>>,
+    excluding: bool,
     load_rx: Option<Receiver<LoadDone>>,
     filter_rx: Option<Receiver<FilterDone>>,
     load_id: u64,
@@ -117,12 +125,18 @@ struct FindCountDone {
     before: Vec<u32>,
 }
 
+struct ExcludeDone {
+    id: u64,
+    rows: Vec<Row>,
+}
+
 impl LogApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         load_fonts(&cc.egui_ctx);
         Self {
             pattern: String::new(),
+            exclude: String::new(),
             find: String::new(),
             find_matcher: None,
             find_row: None,
@@ -145,6 +159,7 @@ impl LogApp {
             doc: None,
             doc_id: 0,
             file_name: String::new(),
+            base_rows: Rows::None,
             rows: Rows::None,
             matched: 0,
             matcher: None,
@@ -154,6 +169,11 @@ impl LogApp {
             loading: false,
             inputs_dirty: false,
             dirty_at: Instant::now(),
+            exclude_dirty: false,
+            exclude_at: Instant::now(),
+            exclude_id: 0,
+            exclude_rx: None,
+            excluding: false,
             load_rx: None,
             filter_rx: None,
             load_id: 0,
@@ -174,6 +194,49 @@ impl LogApp {
     fn mark_dirty(&mut self) {
         self.inputs_dirty = true;
         self.dirty_at = Instant::now();
+    }
+
+    fn set_base(&mut self, rows: Rows) {
+        self.base_rows = rows;
+        self.start_exclude();
+    }
+
+    fn mark_exclude(&mut self) {
+        self.exclude_dirty = true;
+        self.exclude_at = Instant::now();
+    }
+
+    /// 从当前过滤结果里去掉命中排除项的行。没有排除项时原样显示。
+    fn start_exclude(&mut self) {
+        self.exclude_dirty = false;
+        self.exclude_id = self.exclude_id.wrapping_add(1);
+        let id = self.exclude_id;
+        let Some(pattern) = exclusion_regex(&self.exclude) else {
+            self.excluding = false;
+            self.set_rows(self.base_rows.clone());
+            return;
+        };
+        let Some(doc) = self.doc.clone() else {
+            self.excluding = false;
+            self.set_rows(Rows::None);
+            return;
+        };
+        let matcher = match Matcher::new(&pattern, SearchKind::Regex, self.case_sensitive, true) {
+            Ok(matcher) => matcher,
+            Err(_) => {
+                self.excluding = false;
+                self.set_rows(self.base_rows.clone());
+                return;
+            }
+        };
+        let base = self.base_rows.clone();
+        self.excluding = true;
+        let (tx, rx) = mpsc::channel();
+        self.exclude_rx = Some(rx);
+        thread::spawn(move || {
+            let rows = without_matches(&doc, &base, &matcher);
+            let _ = tx.send(ExcludeDone { id, rows });
+        });
     }
 
     fn sync_find(&mut self) {
@@ -299,8 +362,8 @@ impl LogApp {
         let id = self.filter_id;
         let doc_id = self.doc_id;
         if self.pattern.is_empty() {
-            if !matches!(self.rows, Rows::All) {
-                self.set_rows(Rows::All);
+            if !matches!(self.base_rows, Rows::All) {
+                self.set_base(Rows::All);
             }
             self.matched = doc.line_count() as u64;
             self.matcher = None;
@@ -373,7 +436,7 @@ impl LogApp {
                         Err(err) => {
                             self.error = format!("无法读取文件：{err}");
                             self.doc = None;
-                            self.set_rows(Rows::None);
+                            self.set_base(Rows::None);
                         }
                     }
                 }
@@ -388,13 +451,13 @@ impl LogApp {
                     match done.result {
                         Ok(output) => {
                             self.matched = output.matched;
-                            self.set_rows(Rows::Filtered(Arc::new(output.rows)));
+                            self.set_base(Rows::Filtered(Arc::new(output.rows)));
                             self.matcher = Some(output.matcher);
                             self.error.clear();
                         }
                         Err(err) => {
                             self.error = err;
-                            self.set_rows(Rows::Filtered(Arc::new(Vec::new())));
+                            self.set_base(Rows::Filtered(Arc::new(Vec::new())));
                             self.matched = 0;
                             self.matcher = None;
                         }
@@ -416,11 +479,30 @@ impl LogApp {
             self.inputs_dirty = false;
             self.request_filter();
         }
+        if let Some(rx) = &self.exclude_rx {
+            if let Ok(done) = rx.try_recv() {
+                if done.id == self.exclude_id {
+                    self.excluding = false;
+                    self.set_rows(Rows::Filtered(Arc::new(done.rows)));
+                }
+            }
+        }
+
         if self.find_count_dirty && self.find_count_at.elapsed() >= Duration::from_millis(120) {
             self.request_find_count();
         }
+        if self.exclude_dirty && self.exclude_at.elapsed() >= Duration::from_millis(120) {
+            self.start_exclude();
+        }
         let counting = self.find_matcher.is_some() && self.find_total.is_none();
-        if self.loading || self.filtering || self.inputs_dirty || self.find_count_dirty || counting {
+        if self.loading
+            || self.filtering
+            || self.excluding
+            || self.inputs_dirty
+            || self.exclude_dirty
+            || self.find_count_dirty
+            || counting
+        {
             ctx.request_repaint_after(Duration::from_millis(40));
         }
     }
@@ -440,7 +522,7 @@ impl LogApp {
             } else {
                 ui.weak("打开日志，或把文件拖进窗口");
             }
-            if self.loading || self.filtering {
+            if self.loading || self.filtering || self.excluding {
                 ui.spinner();
             }
         });
@@ -458,6 +540,18 @@ impl LogApp {
             );
             if response.changed() {
                 self.mark_dirty();
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("去掉");
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut self.exclude)
+                    .hint_text("从当前结果去掉，多项用 | 分开")
+                    .desired_width(f32::INFINITY),
+            );
+            if response.changed() {
+                self.mark_exclude();
             }
         });
 
@@ -485,6 +579,7 @@ impl LogApp {
             if ui.checkbox(&mut self.regex, "正则").changed() {
                 if !self.case_touched {
                     self.case_sensitive = self.regex;
+                    self.mark_exclude();
                 }
                 self.sync_find();
                 self.mark_dirty();
@@ -495,6 +590,7 @@ impl LogApp {
             if ui.checkbox(&mut self.case_sensitive, "区分大小写").changed() {
                 self.case_touched = true;
                 self.sync_find();
+                self.mark_exclude();
                 self.mark_dirty();
             }
             ui.checkbox(&mut self.line_numbers, "行号");
@@ -971,6 +1067,40 @@ fn monospace_font() -> egui::FontId {
     egui::FontId::monospace(FONT_SIZE)
 }
 
+/// 用 `|` 分开的排除项。每一项按字面量匹配，空白项忽略。
+fn exclusion_regex(text: &str) -> Option<String> {
+    let mut parts = text
+        .split('|')
+        .map(str::trim)
+        .filter(|part| !part.is_empty());
+    let first = parts.next()?;
+    let mut pattern = regex::escape(first);
+    for part in parts {
+        pattern.push('|');
+        pattern.push_str(&regex::escape(part));
+    }
+    Some(pattern)
+}
+
+fn without_matches(doc: &Document, rows: &Rows, matcher: &Matcher) -> Vec<Row> {
+    let keep = |index: u32| matcher.keeps(doc.line(index as usize).as_ref());
+    match rows {
+        Rows::None => Vec::new(),
+        Rows::All => (0..doc.line_count())
+            .filter(|index| keep(*index as u32))
+            .map(|index| Row {
+                index: index as u32,
+                indent: false,
+            })
+            .collect(),
+        Rows::Filtered(rows) => rows
+            .iter()
+            .copied()
+            .filter(|row| keep(row.index))
+            .collect(),
+    }
+}
+
 fn row_of(rows: &Rows, index: usize) -> Option<(u32, bool)> {
     match rows {
         Rows::None => None,
@@ -1099,7 +1229,12 @@ fn load_fonts(ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_position, mark_spans, row_at_y, step_hit, visual_line_count, Mark};
+    use super::{
+        exclusion_regex, find_position, mark_spans, row_at_y, step_hit, visual_line_count,
+        without_matches, Mark, Rows,
+    };
+    use logfilter::{Document, Matcher, Row, SearchKind};
+    use std::sync::Arc;
 
     #[test]
     fn wraps_a_line_that_does_not_fit() {
@@ -1121,6 +1256,42 @@ mod tests {
                 (4, 6, Mark::Find),
                 (6, 8, Mark::Plain),
             ]
+        );
+    }
+
+    #[test]
+    fn exclusion_terms_are_literal_and_split_on_bar() {
+        assert_eq!(exclusion_regex("").as_deref(), None);
+        assert_eq!(exclusion_regex("  |  ").as_deref(), None);
+        assert_eq!(exclusion_regex("a | b").as_deref(), Some("a|b"));
+        assert_eq!(exclusion_regex("a.b|c*").as_deref(), Some(r"a\.b|c\*"));
+    }
+
+    #[test]
+    fn exclusion_drops_matching_rows_from_the_current_result() {
+        let doc = Document::from_bytes(b"keep\nDEBUG noise\nkeep trace\n".to_vec());
+        let rows = Rows::Filtered(Arc::new(vec![
+            Row {
+                index: 0,
+                indent: false,
+            },
+            Row {
+                index: 1,
+                indent: true,
+            },
+            Row {
+                index: 2,
+                indent: false,
+            },
+        ]));
+        let pattern = exclusion_regex("debug|trace").unwrap();
+        let matcher = Matcher::new(&pattern, SearchKind::Regex, false, true).unwrap();
+        assert_eq!(
+            without_matches(&doc, &rows, &matcher),
+            vec![Row {
+                index: 0,
+                indent: false,
+            }]
         );
     }
 
