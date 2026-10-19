@@ -1,0 +1,15 @@
+[package]
+name = "logfilter"
+version = "0.1.0"
+edition = "2021"
+description = "原生窗口的日志搜索与过滤工具"
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
+# 关掉默认的 color：Windows GNU 工具链里的 dlltool 还要再找汇编器，
+# 而 rustup 自带的链接器目录里没有 as.exe。
+clap = { version = "4.5", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "derive"] }
+eframe = "0.32"
+regex = "1"
+rfd = "0.15"
