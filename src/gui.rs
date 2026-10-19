@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -7,7 +8,10 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use logfilter::{filter_document, Document, FilterOptions, Matcher, Row, SearchKind};
 
-const ROW_HEIGHT: f32 = 18.0;
+const FONT_SIZE: f32 = 14.0;
+const INDENT: f32 = 16.0;
+const NUMBER_GAP: f32 = 10.0;
+const ROW_GAP: f32 = 2.0;
 
 pub fn run() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -25,6 +29,8 @@ pub fn run() -> eframe::Result<()> {
 
 struct LogApp {
     pattern: String,
+    find: String,
+    find_matcher: Option<Matcher>,
     regex: bool,
     invert: bool,
     case_sensitive: bool,
@@ -49,8 +55,25 @@ struct LogApp {
     filter_rx: Option<Receiver<FilterDone>>,
     load_id: u64,
     filter_id: u64,
+    rows_stamp: u64,
+    wrap: Option<WrapLayout>,
 }
 
+struct WrapLayout {
+    doc_id: u64,
+    stamp: u64,
+    width_px: i32,
+    line_numbers: bool,
+    pixels: u32,
+    prefix: Vec<f32>,
+    row_height: f32,
+    plain_width: f32,
+    indent_width: f32,
+    number_width: f32,
+    digits: usize,
+}
+
+#[derive(Clone)]
 enum Rows {
     None,
     All,
@@ -82,6 +105,8 @@ impl LogApp {
         load_fonts(&cc.egui_ctx);
         Self {
             pattern: String::new(),
+            find: String::new(),
+            find_matcher: None,
             regex: false,
             invert: false,
             case_sensitive: false,
@@ -106,12 +131,27 @@ impl LogApp {
             filter_rx: None,
             load_id: 0,
             filter_id: 0,
+            rows_stamp: 0,
+            wrap: None,
         }
+    }
+
+    fn set_rows(&mut self, rows: Rows) {
+        self.rows = rows;
+        self.rows_stamp = self.rows_stamp.wrapping_add(1);
     }
 
     fn mark_dirty(&mut self) {
         self.inputs_dirty = true;
         self.dirty_at = Instant::now();
+    }
+
+    fn sync_find(&mut self) {
+        if self.find.is_empty() {
+            self.find_matcher = None;
+            return;
+        }
+        self.find_matcher = Matcher::new(&self.find, SearchKind::Literal, self.case_sensitive, false).ok();
     }
 
     fn open_dialog(&mut self) {
@@ -158,7 +198,9 @@ impl LogApp {
         let id = self.filter_id;
         let doc_id = self.doc_id;
         if self.pattern.is_empty() {
-            self.rows = Rows::All;
+            if !matches!(self.rows, Rows::All) {
+                self.set_rows(Rows::All);
+            }
             self.matched = doc.line_count() as u64;
             self.matcher = None;
             self.error.clear();
@@ -230,7 +272,7 @@ impl LogApp {
                         Err(err) => {
                             self.error = format!("无法读取文件：{err}");
                             self.doc = None;
-                            self.rows = Rows::None;
+                            self.set_rows(Rows::None);
                         }
                     }
                 }
@@ -245,13 +287,13 @@ impl LogApp {
                     match done.result {
                         Ok(output) => {
                             self.matched = output.matched;
-                            self.rows = Rows::Filtered(Arc::new(output.rows));
+                            self.set_rows(Rows::Filtered(Arc::new(output.rows)));
                             self.matcher = Some(output.matcher);
                             self.error.clear();
                         }
                         Err(err) => {
                             self.error = err;
-                            self.rows = Rows::Filtered(Arc::new(Vec::new()));
+                            self.set_rows(Rows::Filtered(Arc::new(Vec::new())));
                             self.matched = 0;
                             self.matcher = None;
                         }
@@ -306,10 +348,23 @@ impl LogApp {
         });
 
         ui.horizontal(|ui| {
+            ui.label("高亮");
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut self.find)
+                    .hint_text("在当前结果里标出，不隐藏行")
+                    .desired_width(f32::INFINITY),
+            );
+            if response.changed() {
+                self.sync_find();
+            }
+        });
+
+        ui.horizontal(|ui| {
             if ui.checkbox(&mut self.regex, "正则").changed() {
                 if !self.case_touched {
                     self.case_sensitive = self.regex;
                 }
+                self.sync_find();
                 self.mark_dirty();
             }
             if ui.checkbox(&mut self.invert, "排除命中行").changed() {
@@ -317,6 +372,7 @@ impl LogApp {
             }
             if ui.checkbox(&mut self.case_sensitive, "区分大小写").changed() {
                 self.case_touched = true;
+                self.sync_find();
                 self.mark_dirty();
             }
             ui.checkbox(&mut self.line_numbers, "行号");
@@ -378,53 +434,225 @@ impl LogApp {
             return;
         }
 
-        let digits = line_digits(self.doc.as_ref().map(|doc| doc.line_count()).unwrap_or(1));
-        egui::ScrollArea::both()
+        egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show_rows(ui, ROW_HEIGHT, self.row_count(), |ui, range| {
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                for index in range {
-                    self.paint_row(ui, index, digits);
-                }
+            .show_viewport(ui, |ui, viewport| {
+                let ctx = ui.ctx().clone();
+                self.ensure_wrap(&ctx, viewport.width());
+                self.paint_visible(ui, viewport);
             });
     }
 
-    fn paint_row(&self, ui: &mut egui::Ui, row_index: usize, digits: usize) {
-        let Some((line_index, indent)) = self.row_at(row_index) else {
+    fn ensure_wrap(&mut self, ctx: &egui::Context, width: f32) {
+        let Some(doc) = self.doc.clone() else {
             return;
         };
-        let Some(doc) = &self.doc else {
-            return;
-        };
-        let text = doc.line(line_index as usize);
-        ui.horizontal(|ui| {
-            if indent {
-                ui.add_space(16.0);
-            }
-            if self.line_numbers {
-                ui.label(
-                    egui::RichText::new(format!("{:>digits$}", line_index + 1))
-                        .monospace()
-                        .weak(),
-                );
-            }
-            let ranges = self
-                .matcher
-                .as_ref()
-                .map(|matcher| matcher.hit_ranges(text.as_ref()))
-                .unwrap_or_default();
-            if ranges.is_empty() {
-                ui.add(
-                    egui::Label::new(egui::RichText::new(text.as_ref()).monospace())
-                        .wrap_mode(egui::TextWrapMode::Extend),
-                );
-            } else {
-                ui.add(
-                    egui::Label::new(highlight_job(text.as_ref(), &ranges))
-                        .wrap_mode(egui::TextWrapMode::Extend),
-                );
-            }
+        let width = width.max(1.0);
+        let width_px = width.round() as i32;
+        let pixels = (ctx.pixels_per_point() * 100.0).round() as u32;
+        let fresh = self.wrap.as_ref().is_some_and(|layout| {
+            layout.doc_id == self.doc_id
+                && layout.stamp == self.rows_stamp
+                && layout.width_px == width_px
+                && layout.line_numbers == self.line_numbers
+                && layout.pixels == pixels
         });
+        if fresh {
+            return;
+        }
+
+        let digits = line_digits(doc.line_count());
+        let font = monospace_font();
+        let rows = self.rows.clone();
+        let line_numbers = self.line_numbers;
+        let count = self.row_count();
+        let (row_height, number_width, prefix) = ctx.fonts(|fonts| {
+            let row_height = fonts.row_height(&font);
+            let digit_width = fonts.glyph_width(&font, '0');
+            let number_width = if line_numbers {
+                digits as f32 * digit_width + NUMBER_GAP
+            } else {
+                0.0
+            };
+            let plain_width = (width - number_width).max(8.0);
+            let indent_width = (plain_width - INDENT).max(8.0);
+            let mut ascii = [0.0f32; 128];
+            for (i, slot) in ascii.iter_mut().enumerate() {
+                *slot = fonts.glyph_width(&font, char::from_u32(i as u32).unwrap_or(' '));
+            }
+            let mut extra = HashMap::<char, f32>::new();
+            let mut prefix = Vec::with_capacity(count + 1);
+            let mut y = 0.0;
+            prefix.push(0.0);
+            for index in 0..count {
+                let Some((line_index, indent)) = row_of(&rows, index) else {
+                    y += row_height + ROW_GAP;
+                    prefix.push(y);
+                    continue;
+                };
+                let text_width = if indent { indent_width } else { plain_width };
+                let text = doc.line(line_index as usize);
+                let lines = visual_line_count(text.as_ref(), text_width + 0.5, |ch| {
+                    if (ch as u32) < 128 {
+                        ascii[ch as usize]
+                    } else {
+                        *extra
+                            .entry(ch)
+                            .or_insert_with(|| fonts.glyph_width(&font, ch))
+                    }
+                });
+                y += lines as f32 * row_height + ROW_GAP;
+                prefix.push(y);
+            }
+            (row_height, number_width, prefix)
+        });
+        let plain_width = (width - number_width).max(8.0);
+        self.wrap = Some(WrapLayout {
+            doc_id: self.doc_id,
+            stamp: self.rows_stamp,
+            width_px,
+            line_numbers,
+            pixels,
+            prefix,
+            row_height,
+            plain_width,
+            indent_width: (plain_width - INDENT).max(8.0),
+            number_width,
+            digits,
+        });
+    }
+
+    fn paint_visible(&mut self, ui: &mut egui::Ui, viewport: egui::Rect) {
+        let Some(total) = self.wrap.as_ref().and_then(|layout| layout.prefix.last().copied())
+        else {
+            return;
+        };
+        ui.set_min_height(total);
+        let count = self
+            .wrap
+            .as_ref()
+            .map(|layout| layout.prefix.len().saturating_sub(1))
+            .unwrap_or(0);
+        if count == 0 {
+            return;
+        }
+        let start = self
+            .wrap
+            .as_ref()
+            .map(|layout| row_at_y(&layout.prefix, viewport.min.y))
+            .unwrap_or(0);
+        let mut y = self
+            .wrap
+            .as_ref()
+            .map(|layout| layout.prefix[start])
+            .unwrap_or(0.0);
+        let content_top = ui.max_rect().top();
+        let left = ui.max_rect().left();
+        let mut index = start;
+        while index < count && y < viewport.max.y + self.wrap.as_ref().map(|layout| layout.row_height).unwrap_or(0.0)
+        {
+            let (galley, number, indent, text_x) = self.row_galleys(ui, index);
+            let height = galley.size().y + ROW_GAP;
+            let top = content_top + y;
+            let mut x = left;
+            if indent {
+                x += INDENT;
+            }
+            if let Some(number) = number {
+                ui.painter().galley(
+                    egui::pos2(x, top),
+                    number,
+                    ui.visuals().weak_text_color(),
+                );
+            }
+            ui.painter()
+                .galley(egui::pos2(text_x, top), galley, egui::Color32::WHITE);
+            self.note_height(index, height);
+            y += height;
+            index += 1;
+        }
+        if let Some(total) = self.wrap.as_ref().and_then(|layout| layout.prefix.last().copied()) {
+            ui.set_min_height(total);
+        }
+    }
+
+    fn row_galleys(
+        &self,
+        ui: &egui::Ui,
+        index: usize,
+    ) -> (
+        std::sync::Arc<egui::Galley>,
+        Option<std::sync::Arc<egui::Galley>>,
+        bool,
+        f32,
+    ) {
+        let layout = self.wrap.as_ref().expect("wrap layout");
+        let (line_index, indent) = self.row_at(index).unwrap_or((0, false));
+        let text = self
+            .doc
+            .as_ref()
+            .map(|doc| doc.line(line_index as usize))
+            .unwrap_or_default();
+        let text_width = if indent {
+            layout.indent_width
+        } else {
+            layout.plain_width
+        };
+        let filter_ranges = self
+            .matcher
+            .as_ref()
+            .map(|matcher| matcher.hit_ranges(text.as_ref()))
+            .unwrap_or_default();
+        let find_ranges = self
+            .find_matcher
+            .as_ref()
+            .map(|matcher| matcher.hit_ranges(text.as_ref()))
+            .unwrap_or_default();
+        let galley = ui.fonts(|fonts| {
+            fonts.layout_job(highlight_job(
+                text.as_ref(),
+                &filter_ranges,
+                &find_ranges,
+                text_width,
+            ))
+        });
+        let number = if self.line_numbers {
+            let digits = layout.digits;
+            Some(ui.fonts(|fonts| {
+                fonts.layout_no_wrap(
+                    format!("{:>digits$}", line_index + 1),
+                    monospace_font(),
+                    ui.visuals().weak_text_color(),
+                )
+            }))
+        } else {
+            None
+        };
+        let text_x = ui.max_rect().left()
+            + if indent { INDENT } else { 0.0 }
+            + if self.line_numbers {
+                layout.number_width
+            } else {
+                0.0
+            };
+        (galley, number, indent, text_x)
+    }
+
+    fn note_height(&mut self, index: usize, height: f32) {
+        let Some(layout) = &mut self.wrap else {
+            return;
+        };
+        if index + 1 >= layout.prefix.len() {
+            return;
+        }
+        let old = layout.prefix[index + 1] - layout.prefix[index];
+        let delta = height - old;
+        if delta.abs() <= 0.5 {
+            return;
+        }
+        for y in &mut layout.prefix[index + 1..] {
+            *y += delta;
+        }
     }
 
     fn row_count(&self) -> usize {
@@ -476,34 +704,145 @@ impl LogApp {
     }
 }
 
-fn highlight_job(text: &str, ranges: &[(usize, usize)]) -> egui::text::LayoutJob {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mark {
+    Plain,
+    Filter,
+    Find,
+}
+
+fn highlight_job(
+    text: &str,
+    filter: &[(usize, usize)],
+    find: &[(usize, usize)],
+    max_width: f32,
+) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
-    let font = egui::FontId::monospace(14.0);
+    job.wrap = egui::text::TextWrapping {
+        max_width,
+        break_anywhere: true,
+        overflow_character: None,
+        ..Default::default()
+    };
+    let font = monospace_font();
     let plain = egui::TextFormat {
         font_id: font.clone(),
         color: egui::Color32::from_rgb(232, 237, 242),
         ..Default::default()
     };
-    let hit = egui::TextFormat {
-        font_id: font,
+    let filter_hit = egui::TextFormat {
+        font_id: font.clone(),
         color: egui::Color32::from_rgb(28, 28, 28),
         background: egui::Color32::from_rgb(224, 161, 90),
         ..Default::default()
     };
-    let mut cursor = 0;
-    for &(start, end) in ranges {
-        if start > cursor && start <= text.len() {
-            job.append(&text[cursor..start], 0.0, plain.clone());
-        }
-        if end > start && end <= text.len() {
-            job.append(&text[start..end], 0.0, hit.clone());
-        }
-        cursor = end;
-    }
-    if cursor < text.len() {
-        job.append(&text[cursor..], 0.0, plain);
+    let find_hit = egui::TextFormat {
+        font_id: font,
+        color: egui::Color32::from_rgb(12, 28, 40),
+        background: egui::Color32::from_rgb(86, 196, 214),
+        ..Default::default()
+    };
+    for (start, end, mark) in mark_spans(text.len(), filter, find) {
+        let format = match mark {
+            Mark::Plain => plain.clone(),
+            Mark::Filter => filter_hit.clone(),
+            Mark::Find => find_hit.clone(),
+        };
+        job.append(&text[start..end], 0.0, format);
     }
     job
+}
+
+/// 把过滤命中和结果内搜索切成不重叠的片段。两处重叠时用搜索的颜色。
+fn mark_spans(
+    len: usize,
+    filter: &[(usize, usize)],
+    find: &[(usize, usize)],
+) -> Vec<(usize, usize, Mark)> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut points = Vec::with_capacity(2 + (filter.len() + find.len()) * 2);
+    points.push(0);
+    points.push(len);
+    for &(start, end) in filter.iter().chain(find) {
+        let start = start.min(len);
+        let end = end.min(len);
+        if start < end {
+            points.push(start);
+            points.push(end);
+        }
+    }
+    points.sort_unstable();
+    points.dedup();
+    points
+        .windows(2)
+        .filter_map(|pair| {
+            let (start, end) = (pair[0], pair[1]);
+            if start >= end {
+                return None;
+            }
+            let mark = if covers(find, start, end) {
+                Mark::Find
+            } else if covers(filter, start, end) {
+                Mark::Filter
+            } else {
+                Mark::Plain
+            };
+            Some((start, end, mark))
+        })
+        .collect()
+}
+
+fn covers(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
+    ranges.iter().any(|&(from, to)| from <= start && end <= to)
+}
+
+fn monospace_font() -> egui::FontId {
+    egui::FontId::monospace(FONT_SIZE)
+}
+
+fn row_of(rows: &Rows, index: usize) -> Option<(u32, bool)> {
+    match rows {
+        Rows::None => None,
+        Rows::All => Some((index as u32, false)),
+        Rows::Filtered(rows) => rows.get(index).map(|row| (row.index, row.indent)),
+    }
+}
+
+fn row_at_y(prefix: &[f32], y: f32) -> usize {
+    if prefix.len() < 2 {
+        return 0;
+    }
+    let mut lo = 0;
+    let mut hi = prefix.len() - 2;
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if prefix[mid] <= y {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+/// 按字符宽度折行。一个字符即使比宽度更宽，也单独占一行。
+fn visual_line_count(text: &str, max_width: f32, mut width_of: impl FnMut(char) -> f32) -> u32 {
+    if text.is_empty() || max_width < 1.0 {
+        return 1;
+    }
+    let mut lines = 1u32;
+    let mut x = 0.0;
+    for ch in text.chars() {
+        let width = width_of(ch);
+        if x > 0.0 && x + width > max_width {
+            lines = lines.saturating_add(1);
+            x = 0.0;
+        }
+        x += width;
+    }
+    lines
 }
 
 fn line_digits(line_count: usize) -> usize {
@@ -555,4 +894,41 @@ fn load_fonts(ctx: &egui::Context) {
             .insert(0, "consolas".to_owned());
     }
     ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mark_spans, row_at_y, visual_line_count, Mark};
+
+    #[test]
+    fn wraps_a_line_that_does_not_fit() {
+        let width = |_| 2.0;
+        assert_eq!(visual_line_count("", 10.0, width), 1);
+        assert_eq!(visual_line_count("ab", 4.0, width), 1);
+        assert_eq!(visual_line_count("abc", 4.0, width), 2);
+        assert_eq!(visual_line_count("W", 1.0, |_| 8.0), 1);
+    }
+
+    #[test]
+    fn find_highlight_covers_overlap_with_the_filter() {
+        let spans = mark_spans(8, &[(0, 4)], &[(2, 6)]);
+        assert_eq!(
+            spans,
+            vec![
+                (0, 2, Mark::Filter),
+                (2, 4, Mark::Find),
+                (4, 6, Mark::Find),
+                (6, 8, Mark::Plain),
+            ]
+        );
+    }
+
+    #[test]
+    fn row_at_y_finds_the_row_under_the_scroll_offset() {
+        let prefix = [0.0, 10.0, 30.0, 40.0];
+        assert_eq!(row_at_y(&prefix, 0.0), 0);
+        assert_eq!(row_at_y(&prefix, 10.0), 1);
+        assert_eq!(row_at_y(&prefix, 29.0), 1);
+        assert_eq!(row_at_y(&prefix, 40.0), 2);
+    }
 }
