@@ -53,6 +53,8 @@ struct LogApp {
     indent_context: bool,
     before: u32,
     after: u32,
+    /// 一行被窗口折成多行时，在最后一行后面再空出的行数。
+    wrap_blanks: u32,
     doc: Option<Arc<Document>>,
     doc_id: u64,
     file_name: String,
@@ -86,6 +88,7 @@ struct WrapLayout {
     width_px: i32,
     line_numbers: bool,
     pixels: u32,
+    blanks: u32,
     prefix: Vec<f32>,
     row_height: f32,
     plain_width: f32,
@@ -172,6 +175,7 @@ impl LogApp {
             indent_context: false,
             before: 0,
             after: 0,
+            wrap_blanks: 1,
             doc: None,
             doc_id: 0,
             file_name: String::new(),
@@ -657,6 +661,9 @@ impl LogApp {
                 }
                 ui.colored_label(egui::Color32::from_rgb(224, 161, 90), status);
             }
+            ui.add_space(16.0);
+            ui.add(egui::DragValue::new(&mut self.wrap_blanks).range(0..=100));
+            ui.label("换行空行");
         });
         ui.add_space(4.0);
     }
@@ -714,6 +721,7 @@ impl LogApp {
                 && layout.width_px == width_px
                 && layout.line_numbers == self.line_numbers
                 && layout.pixels == pixels
+                && layout.blanks == self.wrap_blanks
         });
         if fresh {
             return;
@@ -723,6 +731,7 @@ impl LogApp {
         let font = monospace_font();
         let rows = self.rows.clone();
         let line_numbers = self.line_numbers;
+        let wrap_blanks = self.wrap_blanks;
         let count = self.row_count();
         let (row_height, number_width, prefix) = ctx.fonts(|fonts| {
             let row_height = fonts.row_height(&font);
@@ -759,7 +768,9 @@ impl LogApp {
                             .or_insert_with(|| fonts.glyph_width(&font, ch))
                     }
                 });
-                y += lines as f32 * row_height + ROW_GAP;
+                y += lines as f32 * row_height
+                    + ROW_GAP
+                    + trailing_blank_lines(lines, wrap_blanks) as f32 * row_height;
                 prefix.push(y);
             }
             (row_height, number_width, prefix)
@@ -771,6 +782,7 @@ impl LogApp {
             width_px,
             line_numbers,
             pixels,
+            blanks: self.wrap_blanks,
             prefix,
             row_height,
             plain_width,
@@ -815,13 +827,21 @@ impl LogApp {
         while index < count && y < viewport.max.y + self.wrap.as_ref().map(|layout| layout.row_height).unwrap_or(0.0)
         {
             let (galley, number, indent, text_x) = self.row_galleys(ui, index);
-            let height = galley.size().y + ROW_GAP;
+            let text_height = galley.size().y;
+            let row_height = self
+                .wrap
+                .as_ref()
+                .map(|layout| layout.row_height)
+                .unwrap_or(text_height);
+            let extra = trailing_blank_lines(galley.rows.len() as u32, self.wrap_blanks) as f32
+                * row_height;
+            let height = text_height + ROW_GAP + extra;
             let top = content_top + y;
             if self.find_row == Some(index) {
                 ui.painter().rect_filled(
                     egui::Rect::from_min_size(
                         egui::pos2(left, top),
-                        egui::vec2(ui.max_rect().width(), (height - ROW_GAP).max(1.0)),
+                        egui::vec2(ui.max_rect().width(), text_height.max(1.0)),
                     ),
                     0.0,
                     egui::Color32::from_rgba_unmultiplied(86, 196, 214, 40),
@@ -1402,6 +1422,11 @@ fn row_at_y(prefix: &[f32], y: f32) -> usize {
     lo
 }
 
+/// 只有被折成多行的原文，才在最后一行后再空出这么多行。
+fn trailing_blank_lines(visual_lines: u32, blanks: u32) -> u32 {
+    if visual_lines > 1 { blanks } else { 0 }
+}
+
 /// 按字符宽度折行。一个字符即使比宽度更宽，也单独占一行。
 fn visual_line_count(text: &str, max_width: f32, mut width_of: impl FnMut(char) -> f32) -> u32 {
     if text.is_empty() || max_width < 1.0 {
@@ -1525,11 +1550,19 @@ fn load_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::{
-        copy_lines, exclusion_regex, find_position, mark_spans, row_at_y, step_hit, visual_line_count,
+        copy_lines, exclusion_regex, find_position, mark_spans, row_at_y, step_hit,
+        trailing_blank_lines, visual_line_count,
         without_matches, Mark, Rows, TextPos,
     };
     use logfilter::{Document, Matcher, Row, SearchKind};
     use std::sync::Arc;
+
+    #[test]
+    fn wrapped_lines_keep_blank_rows_after_the_last_visual_line() {
+        assert_eq!(trailing_blank_lines(1, 3), 0);
+        assert_eq!(trailing_blank_lines(2, 1), 1);
+        assert_eq!(trailing_blank_lines(4, 0), 0);
+    }
 
     #[test]
     fn wraps_a_line_that_does_not_fit() {
