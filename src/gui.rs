@@ -67,17 +67,18 @@ struct LogApp {
     elapsed: Option<Duration>,
     filtering: bool,
     loading: bool,
-    inputs_dirty: bool,
-    dirty_at: Instant,
     exclude_dirty: bool,
     exclude_at: Instant,
     exclude_id: u64,
     exclude_rx: Option<Receiver<ExcludeDone>>,
     excluding: bool,
     load_rx: Option<Receiver<LoadDone>>,
-    filter_rx: Option<Receiver<FilterDone>>,
     load_id: u64,
     filter_id: u64,
+    tabs: Vec<ResultTab>,
+    active: usize,
+    tab_seq: u64,
+    search_jobs: Vec<SearchJob>,
     rows_stamp: u64,
     wrap: Option<WrapLayout>,
 }
@@ -132,7 +133,26 @@ struct FindCountDone {
 
 struct ExcludeDone {
     id: u64,
+    tab_id: u64,
     rows: Vec<Row>,
+}
+
+#[derive(Clone)]
+struct ResultTab {
+    id: u64,
+    title: String,
+    base_rows: Rows,
+    rows: Rows,
+    matcher: Option<Matcher>,
+    matched: u64,
+    elapsed: Option<Duration>,
+    error: String,
+}
+
+struct SearchJob {
+    id: u64,
+    title: String,
+    rx: Receiver<FilterDone>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,17 +207,18 @@ impl LogApp {
             elapsed: None,
             filtering: false,
             loading: false,
-            inputs_dirty: false,
-            dirty_at: Instant::now(),
             exclude_dirty: false,
             exclude_at: Instant::now(),
             exclude_id: 0,
             exclude_rx: None,
             excluding: false,
             load_rx: None,
-            filter_rx: None,
             load_id: 0,
             filter_id: 0,
+            tabs: Vec::new(),
+            active: 0,
+            tab_seq: 0,
+            search_jobs: Vec::new(),
             rows_stamp: 0,
             wrap: None,
         }
@@ -210,11 +231,19 @@ impl LogApp {
         self.find_jump = None;
         self.selection = None;
         self.mark_find_count();
+        self.sync_active_tab();
     }
 
-    fn mark_dirty(&mut self) {
-        self.inputs_dirty = true;
-        self.dirty_at = Instant::now();
+    fn sync_active_tab(&mut self) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        tab.base_rows = self.base_rows.clone();
+        tab.rows = self.rows.clone();
+        tab.matcher = self.matcher.clone();
+        tab.matched = self.matched;
+        tab.elapsed = self.elapsed;
+        tab.error = self.error.clone();
     }
 
     fn set_base(&mut self, rows: Rows) {
@@ -232,6 +261,7 @@ impl LogApp {
         self.exclude_dirty = false;
         self.exclude_id = self.exclude_id.wrapping_add(1);
         let id = self.exclude_id;
+        let tab_id = self.tabs.get(self.active).map(|tab| tab.id).unwrap_or(0);
         let Some(pattern) = exclusion_regex(&self.exclude) else {
             self.excluding = false;
             self.set_rows(self.base_rows.clone());
@@ -256,7 +286,7 @@ impl LogApp {
         self.exclude_rx = Some(rx);
         thread::spawn(move || {
             let rows = without_matches(&doc, &base, &matcher);
-            let _ = tx.send(ExcludeDone { id, rows });
+            let _ = tx.send(ExcludeDone { id, tab_id, rows });
         });
     }
 
@@ -375,26 +405,45 @@ impl LogApp {
         });
     }
 
-    fn request_filter(&mut self) {
+    /// 打开或换文件后，只留下原文标签。过滤结果不写进这一页。
+    fn reset_source_tab(&mut self) {
+        self.search_jobs.clear();
+        self.filtering = false;
+        self.excluding = false;
+        self.exclude_id = self.exclude_id.wrapping_add(1);
+        self.tab_seq += 1;
+        let matched = self.doc.as_ref().map(|doc| doc.line_count() as u64).unwrap_or(0);
+        self.tabs = vec![ResultTab {
+            id: self.tab_seq,
+            title: "原文".to_owned(),
+            base_rows: Rows::All,
+            rows: Rows::All,
+            matcher: None,
+            matched,
+            elapsed: Some(Duration::ZERO),
+            error: String::new(),
+        }];
+        self.active = 0;
+        self.base_rows = Rows::All;
+        self.matched = matched;
+        self.matcher = None;
+        self.elapsed = Some(Duration::ZERO);
+        self.error.clear();
+        self.set_rows(Rows::All);
+        self.start_exclude();
+    }
+
+    fn submit_search(&mut self) {
         let Some(doc) = self.doc.clone() else {
             return;
         };
+        if self.pattern.is_empty() {
+            return;
+        }
         self.filter_id += 1;
         let id = self.filter_id;
         let doc_id = self.doc_id;
-        if self.pattern.is_empty() {
-            if !matches!(self.base_rows, Rows::All) {
-                self.set_base(Rows::All);
-            }
-            self.matched = doc.line_count() as u64;
-            self.matcher = None;
-            self.error.clear();
-            self.elapsed = Some(Duration::ZERO);
-            self.filtering = false;
-            return;
-        }
-
-        self.filtering = true;
+        let title = search_tab_title(&self.pattern, self.invert);
         let pattern = self.pattern.clone();
         let regex = self.regex;
         let invert = self.invert;
@@ -403,7 +452,8 @@ impl LogApp {
         let after = self.after as usize;
         let indent_context = self.indent_context;
         let (tx, rx) = mpsc::channel();
-        self.filter_rx = Some(rx);
+        self.search_jobs.push(SearchJob { id, title, rx });
+        self.filtering = true;
         thread::spawn(move || {
             let started = Instant::now();
             let kind = if regex {
@@ -438,6 +488,65 @@ impl LogApp {
         });
     }
 
+    fn open_filtered_tab(&mut self, title: String, done: FilterDone) {
+        let (base, matcher, matched, error) = match done.result {
+            Ok(output) => (
+                Rows::Filtered(Arc::new(output.rows)),
+                Some(output.matcher),
+                output.matched,
+                String::new(),
+            ),
+            Err(err) => (Rows::Filtered(Arc::new(Vec::new())), None, 0, err),
+        };
+        self.tab_seq += 1;
+        self.tabs.push(ResultTab {
+            id: self.tab_seq,
+            title,
+            base_rows: base.clone(),
+            rows: base.clone(),
+            matcher: matcher.clone(),
+            matched,
+            elapsed: Some(done.elapsed),
+            error: error.clone(),
+        });
+        self.active = self.tabs.len() - 1;
+        self.base_rows = base.clone();
+        self.matcher = matcher;
+        self.matched = matched;
+        self.elapsed = Some(done.elapsed);
+        self.error = error;
+        self.set_rows(base);
+        if exclusion_regex(&self.exclude).is_some() {
+            self.start_exclude();
+        }
+    }
+
+    fn activate(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let tab = self.tabs[index].clone();
+        self.active = index;
+        self.base_rows = tab.base_rows;
+        self.matcher = tab.matcher;
+        self.matched = tab.matched;
+        self.elapsed = tab.elapsed;
+        self.error = tab.error;
+        self.set_rows(tab.rows);
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        if index == 0 || index >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(index);
+        if self.active == index {
+            self.activate(index.min(self.tabs.len() - 1));
+        } else if self.active > index {
+            self.active -= 1;
+        }
+    }
+
     fn pump(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.load_rx {
             if let Ok(done) = rx.try_recv() {
@@ -451,12 +560,15 @@ impl LogApp {
                                 .map(|name| name.to_string_lossy().into_owned())
                                 .unwrap_or(done.name);
                             self.doc = Some(Arc::new(doc));
-                            self.inputs_dirty = false;
-                            self.request_filter();
+                            self.reset_source_tab();
                         }
                         Err(err) => {
                             self.error = format!("无法读取文件：{err}");
                             self.doc = None;
+                            self.tabs.clear();
+                            self.active = 0;
+                            self.search_jobs.clear();
+                            self.filtering = false;
                             self.set_base(Rows::None);
                         }
                     }
@@ -464,28 +576,19 @@ impl LogApp {
             }
         }
 
-        if let Some(rx) = &self.filter_rx {
-            if let Ok(done) = rx.try_recv() {
-                if done.id == self.filter_id && done.doc_id == self.doc_id {
-                    self.filtering = false;
-                    self.elapsed = Some(done.elapsed);
-                    match done.result {
-                        Ok(output) => {
-                            self.matched = output.matched;
-                            self.set_base(Rows::Filtered(Arc::new(output.rows)));
-                            self.matcher = Some(output.matcher);
-                            self.error.clear();
-                        }
-                        Err(err) => {
-                            self.error = err;
-                            self.set_base(Rows::Filtered(Arc::new(Vec::new())));
-                            self.matched = 0;
-                            self.matcher = None;
-                        }
-                    }
+        let jobs = std::mem::take(&mut self.search_jobs);
+        let mut pending = Vec::new();
+        for job in jobs {
+            match job.rx.try_recv() {
+                Ok(done) if done.id == job.id && done.doc_id == self.doc_id => {
+                    self.open_filtered_tab(job.title, done);
                 }
+                Ok(_) | Err(mpsc::TryRecvError::Disconnected) => {}
+                Err(mpsc::TryRecvError::Empty) => pending.push(job),
             }
         }
+        self.search_jobs.extend(pending);
+        self.filtering = !self.search_jobs.is_empty();
 
         if let Some(rx) = &self.find_count_rx {
             if let Ok(done) = rx.try_recv() {
@@ -496,15 +599,18 @@ impl LogApp {
             }
         }
 
-        if self.inputs_dirty && self.dirty_at.elapsed() >= Duration::from_millis(120) {
-            self.inputs_dirty = false;
-            self.request_filter();
-        }
         if let Some(rx) = &self.exclude_rx {
             if let Ok(done) = rx.try_recv() {
                 if done.id == self.exclude_id {
                     self.excluding = false;
-                    self.set_rows(Rows::Filtered(Arc::new(done.rows)));
+                    let rows = Rows::Filtered(Arc::new(done.rows));
+                    if let Some(index) = self.tabs.iter().position(|tab| tab.id == done.tab_id) {
+                        if index == self.active {
+                            self.set_rows(rows);
+                        } else {
+                            self.tabs[index].rows = rows;
+                        }
+                    }
                 }
             }
         }
@@ -519,7 +625,6 @@ impl LogApp {
         if self.loading
             || self.filtering
             || self.excluding
-            || self.inputs_dirty
             || self.exclude_dirty
             || self.find_count_dirty
             || counting
@@ -553,14 +658,16 @@ impl LogApp {
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.pattern)
                     .hint_text(if self.regex {
-                        "正则，例如 ERROR|FATAL"
+                        "正则，回车后在新标签打开"
                     } else {
-                        "要查找的文本"
+                        "输入文本，回车后在新标签打开"
                     })
                     .desired_width(f32::INFINITY),
             );
-            if response.changed() {
-                self.mark_dirty();
+            let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if response.lost_focus() && enter && !self.pattern.is_empty() && self.doc.is_some() {
+                response.request_focus();
+                self.submit_search();
             }
         });
 
@@ -603,34 +710,18 @@ impl LogApp {
                     self.mark_exclude();
                 }
                 self.sync_find();
-                self.mark_dirty();
             }
-            if ui.checkbox(&mut self.invert, "排除命中行").changed() {
-                self.mark_dirty();
-            }
+            ui.checkbox(&mut self.invert, "排除命中行");
             if ui.checkbox(&mut self.case_sensitive, "区分大小写").changed() {
                 self.case_touched = true;
                 self.sync_find();
                 self.mark_exclude();
-                self.mark_dirty();
             }
             ui.checkbox(&mut self.line_numbers, "行号");
-            if ui.checkbox(&mut self.indent_context, "缩进上下文").changed() {
-                self.mark_dirty();
-            }
-            if ui
-                .add(egui::DragValue::new(&mut self.before).range(0..=10_000))
-                .changed()
-            {
-                self.mark_dirty();
-            }
+            ui.checkbox(&mut self.indent_context, "缩进上下文");
+            ui.add(egui::DragValue::new(&mut self.before).range(0..=10_000));
             ui.label("前文");
-            if ui
-                .add(egui::DragValue::new(&mut self.after).range(0..=10_000))
-                .changed()
-            {
-                self.mark_dirty();
-            }
+            ui.add(egui::DragValue::new(&mut self.after).range(0..=10_000));
             ui.label("后文");
         });
 
@@ -665,7 +756,39 @@ impl LogApp {
             ui.add(egui::DragValue::new(&mut self.wrap_blanks).range(0..=100));
             ui.label("换行空行");
         });
+        self.tab_bar(ui);
         ui.add_space(4.0);
+    }
+
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        ui.separator();
+        let mut activate = None;
+        let mut close = None;
+        egui::ScrollArea::horizontal()
+            .id_salt("result_tabs")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (index, tab) in self.tabs.iter().enumerate() {
+                        let response = ui
+                            .selectable_label(index == self.active, short_text(&tab.title, 24))
+                            .on_hover_text(&tab.title);
+                        if response.clicked() && index != self.active {
+                            activate = Some(index);
+                        }
+                        if index > 0 && ui.small_button("×").clicked() {
+                            close = Some(index);
+                        }
+                    }
+                });
+            });
+        if let Some(index) = close {
+            self.close_tab(index);
+        } else if let Some(index) = activate {
+            self.activate(index);
+        }
     }
 
     fn results(&mut self, ui: &mut egui::Ui) {
@@ -685,7 +808,7 @@ impl LogApp {
                         ui.weak("也可以点这里后按 Ctrl+V，把剪贴板内容当作当前文本");
                     });
                 } else {
-                    ui.label(if self.pattern.is_empty() {
+                    ui.label(if self.active == 0 {
                         "文件是空的"
                     } else {
                         "没有匹配的行"
@@ -695,7 +818,9 @@ impl LogApp {
             return;
         }
 
+        let tab_id = self.tabs.get(self.active).map(|tab| tab.id).unwrap_or(0);
         egui::ScrollArea::vertical()
+            .id_salt(tab_id)
             .auto_shrink([false, false])
             .scroll_source(egui::containers::scroll_area::ScrollSource {
                 drag: false,
@@ -1133,17 +1258,8 @@ impl LogApp {
         self.doc = Some(Arc::new(Document::from_bytes(text.into_bytes())));
         self.error.clear();
         self.loading = false;
-        self.inputs_dirty = false;
         self.selection = None;
-        if self.pattern.is_empty() {
-            self.matched = self.doc.as_ref().map(|doc| doc.line_count() as u64).unwrap_or(0);
-            self.matcher = None;
-            self.elapsed = Some(Duration::ZERO);
-            self.filtering = false;
-            self.set_base(Rows::All);
-        } else {
-            self.request_filter();
-        }
+        self.reset_source_tab();
     }
 
     fn handle_result_keys(&mut self, ctx: &egui::Context) {
@@ -1454,6 +1570,24 @@ fn line_digits(line_count: usize) -> usize {
     width.max(5)
 }
 
+fn search_tab_title(pattern: &str, invert: bool) -> String {
+    if invert {
+        format!("排除 {pattern}")
+    } else {
+        pattern.to_owned()
+    }
+}
+
+fn short_text(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 fn result_id() -> egui::Id {
     egui::Id::new("log_results")
 }
@@ -1550,12 +1684,21 @@ fn load_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::{
-        copy_lines, exclusion_regex, find_position, mark_spans, row_at_y, step_hit,
+        copy_lines, exclusion_regex, find_position, mark_spans, row_at_y, search_tab_title, short_text,
+        step_hit,
         trailing_blank_lines, visual_line_count,
         without_matches, Mark, Rows, TextPos,
     };
     use logfilter::{Document, Matcher, Row, SearchKind};
     use std::sync::Arc;
+
+    #[test]
+    fn search_tabs_keep_the_query_text_on_the_new_tab() {
+        assert_eq!(search_tab_title("ERROR", false), "ERROR");
+        assert_eq!(search_tab_title("ERROR", true), "排除 ERROR");
+        assert_eq!(short_text("原文", 24), "原文");
+        assert_eq!(short_text("1234567890123456789012345", 24), "123456789012345678901234…");
+    }
 
     #[test]
     fn wrapped_lines_keep_blank_rows_after_the_last_visual_line() {
