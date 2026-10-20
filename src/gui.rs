@@ -35,6 +35,8 @@ struct LogApp {
     /// 当前高亮命中在结果列表中的行。`None` 表示下一次从窗口里的当前行开始。
     find_row: Option<usize>,
     find_jump: Option<usize>,
+    /// 结果文本里的选区。锚点和活动端可以跨多行。
+    selection: Option<Selection>,
     find_query: u64,
     find_total: Option<u64>,
     /// `before[i]` 是第 i 行之前已经出现的高亮次数。
@@ -130,6 +132,19 @@ struct ExcludeDone {
     rows: Vec<Row>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TextPos {
+    row: usize,
+    /// 行文本里的字符下标，不是字节下标。
+    cursor: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Selection {
+    anchor: TextPos,
+    head: TextPos,
+}
+
 impl LogApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
@@ -141,6 +156,7 @@ impl LogApp {
             find_matcher: None,
             find_row: None,
             find_jump: None,
+            selection: None,
             find_query: 0,
             find_total: None,
             find_before: Vec::new(),
@@ -188,6 +204,7 @@ impl LogApp {
         self.rows_stamp = self.rows_stamp.wrapping_add(1);
         self.find_row = None;
         self.find_jump = None;
+        self.selection = None;
         self.mark_find_count();
     }
 
@@ -645,28 +662,38 @@ impl LogApp {
     }
 
     fn results(&mut self, ui: &mut egui::Ui) {
-        if self.doc.is_none() {
+        if self.doc.is_none() || self.row_count() == 0 {
+            let response = ui.interact(
+                ui.available_rect_before_wrap(),
+                result_id(),
+                egui::Sense::click(),
+            );
+            if response.clicked() {
+                response.request_focus();
+            }
             ui.centered_and_justified(|ui| {
-                ui.vertical_centered(|ui| {
-                    ui.label("把日志文件拖到这里，或点击「打开文件」");
-                    ui.weak("文件在内存里按行索引，窗口只绘制看得见的行");
-                });
-            });
-            return;
-        }
-        if self.row_count() == 0 {
-            ui.centered_and_justified(|ui| {
-                ui.label(if self.pattern.is_empty() {
-                    "文件是空的"
+                if self.doc.is_none() {
+                    ui.vertical_centered(|ui| {
+                        ui.label("把日志文件拖到这里，或点击「打开文件」");
+                        ui.weak("也可以点这里后按 Ctrl+V，把剪贴板内容当作当前文本");
+                    });
                 } else {
-                    "没有匹配的行"
-                });
+                    ui.label(if self.pattern.is_empty() {
+                        "文件是空的"
+                    } else {
+                        "没有匹配的行"
+                    });
+                }
             });
             return;
         }
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
+            .scroll_source(egui::containers::scroll_area::ScrollSource {
+                drag: false,
+                ..egui::containers::scroll_area::ScrollSource::ALL
+            })
             .show_viewport(ui, |ui, viewport| {
                 let ctx = ui.ctx().clone();
                 self.ensure_wrap(&ctx, viewport.width());
@@ -767,6 +794,7 @@ impl LogApp {
         if count == 0 {
             return;
         }
+        self.interact_selection(ui);
         let start = self
             .wrap
             .as_ref()
@@ -808,6 +836,19 @@ impl LogApp {
                     egui::pos2(x, top),
                     number,
                     ui.visuals().weak_text_color(),
+                );
+            }
+            let mut galley = galley;
+            if let Some((from, to)) = self.selection_on_row(index, galley.end().index) {
+                let range = egui::text_selection::CCursorRange::two(
+                    egui::text::CCursor::new(from),
+                    egui::text::CCursor::new(to),
+                );
+                egui::text_selection::visuals::paint_text_selection(
+                    &mut galley,
+                    ui.visuals(),
+                    &range,
+                    None,
                 );
             }
             ui.painter()
@@ -920,6 +961,208 @@ impl LogApp {
         }
     }
 
+    fn interact_selection(&mut self, ui: &mut egui::Ui) {
+        let id = result_id();
+        let response = ui.interact(ui.max_rect(), id, egui::Sense::click_and_drag());
+        let pointer = response
+            .interact_pointer_pos()
+            .or_else(|| ui.input(|input| input.pointer.hover_pos()));
+        if response.clicked() {
+            response.request_focus();
+            if let Some(pos) = pointer.and_then(|screen| self.text_pos_at(ui, screen)) {
+                let shift = ui.input(|input| input.modifiers.shift);
+                self.place_selection(pos, shift);
+            }
+        } else if response.drag_started() {
+            response.request_focus();
+            let shift = ui.input(|input| input.modifiers.shift);
+            let origin = ui
+                .input(|input| input.pointer.press_origin())
+                .and_then(|screen| self.text_pos_at(ui, screen));
+            let head = pointer.and_then(|screen| self.text_pos_at(ui, screen));
+            if shift {
+                if let Some(pos) = head.or(origin) {
+                    self.place_selection(pos, true);
+                }
+            } else if let Some(anchor) = origin.or(head) {
+                self.selection = Some(Selection {
+                    anchor,
+                    head: head.unwrap_or(anchor),
+                });
+            }
+        } else if response.dragged() {
+            if let Some(pos) = pointer.and_then(|screen| self.text_pos_at(ui, screen)) {
+                match &mut self.selection {
+                    Some(selection) => selection.head = pos,
+                    None => self.place_selection(pos, false),
+                }
+            }
+        }
+    }
+
+    fn text_pos_at(&self, ui: &egui::Ui, screen: egui::Pos2) -> Option<TextPos> {
+        let layout = self.wrap.as_ref()?;
+        let count = self.row_count();
+        if count == 0 || layout.prefix.len() < 2 {
+            return None;
+        }
+        let content_y = (screen.y - ui.max_rect().top()).max(0.0);
+        let row = row_at_y(&layout.prefix, content_y).min(count - 1);
+        let (galley, _, _, text_x) = self.row_galleys(ui, row);
+        let local = egui::vec2(screen.x - text_x, content_y - layout.prefix[row]);
+        Some(TextPos {
+            row,
+            cursor: galley.cursor_from_pos(local).index,
+        })
+    }
+
+    fn place_selection(&mut self, pos: TextPos, shift: bool) {
+        if shift {
+            if let Some(selection) = &mut self.selection {
+                selection.head = pos;
+                return;
+            }
+        }
+        self.selection = Some(Selection {
+            anchor: pos,
+            head: pos,
+        });
+    }
+
+    fn select_all(&mut self) {
+        let count = self.row_count();
+        if count == 0 {
+            self.selection = None;
+            return;
+        }
+        self.selection = Some(Selection {
+            anchor: TextPos { row: 0, cursor: 0 },
+            head: TextPos {
+                row: count - 1,
+                cursor: self.line_chars(count - 1),
+            },
+        });
+    }
+
+    fn line_chars(&self, row: usize) -> usize {
+        let Some(doc) = &self.doc else {
+            return 0;
+        };
+        let Some((line, _)) = self.row_at(row) else {
+            return 0;
+        };
+        doc.line(line as usize).chars().count()
+    }
+
+    fn selection_on_row(&self, row: usize, char_len: usize) -> Option<(usize, usize)> {
+        let selection = self.selection?;
+        let (start, end) = ordered_span(selection.anchor, selection.head);
+        if row < start.row || row > end.row {
+            return None;
+        }
+        let from = if row == start.row {
+            start.cursor.min(char_len)
+        } else {
+            0
+        };
+        let to = if row == end.row {
+            end.cursor.min(char_len)
+        } else {
+            char_len
+        };
+        if from >= to { None } else { Some((from, to)) }
+    }
+
+    fn selection_text(&self) -> Option<String> {
+        let selection = self.selection?;
+        let doc = self.doc.as_ref()?;
+        let count = self.row_count();
+        if count == 0 {
+            return None;
+        }
+        let (start, end) = ordered_span(selection.anchor, selection.head);
+        if start.row == end.row && start.cursor == end.cursor {
+            return None;
+        }
+        let start_row = start.row.min(count - 1);
+        let end_row = end.row.min(count - 1);
+        let mut lines = Vec::with_capacity(end_row - start_row + 1);
+        for row in start_row..=end_row {
+            let (line, _) = self.row_at(row)?;
+            lines.push(doc.line(line as usize).into_owned());
+        }
+        copy_lines(
+            &lines,
+            TextPos {
+                row: 0,
+                cursor: start.cursor,
+            },
+            TextPos {
+                row: lines.len() - 1,
+                cursor: end.cursor,
+            },
+        )
+    }
+
+    /// 结果区获得焦点时，用剪贴板文字换掉当前文本。
+    fn paste_document(&mut self, text: String) {
+        self.load_id += 1;
+        self.filter_id += 1;
+        self.doc_id = self.load_id;
+        self.file_name = "剪贴板".to_owned();
+        self.doc = Some(Arc::new(Document::from_bytes(text.into_bytes())));
+        self.error.clear();
+        self.loading = false;
+        self.inputs_dirty = false;
+        self.selection = None;
+        if self.pattern.is_empty() {
+            self.matched = self.doc.as_ref().map(|doc| doc.line_count() as u64).unwrap_or(0);
+            self.matcher = None;
+            self.elapsed = Some(Duration::ZERO);
+            self.filtering = false;
+            self.set_base(Rows::All);
+        } else {
+            self.request_filter();
+        }
+    }
+
+    fn handle_result_keys(&mut self, ctx: &egui::Context) {
+        let active = ctx.memory(|memory| memory.focused() == Some(result_id()));
+        if !active {
+            return;
+        }
+        let mut select_all = false;
+        let mut copy = false;
+        let mut paste = None;
+        ctx.input(|input| {
+            for event in &input.events {
+                match event {
+                    egui::Event::Copy => copy = true,
+                    egui::Event::Paste(text) => paste = Some(text.clone()),
+                    egui::Event::Key {
+                        key: egui::Key::A,
+                        pressed: true,
+                        modifiers,
+                        repeat: false,
+                        ..
+                    } if modifiers.command && !modifiers.shift => select_all = true,
+                    _ => {}
+                }
+            }
+        });
+        if select_all {
+            self.select_all();
+        }
+        if copy {
+            if let Some(text) = self.selection_text() {
+                ctx.copy_text(text);
+            }
+        }
+        if let Some(text) = paste {
+            self.paste_document(text);
+        }
+    }
+
     fn row_count(&self) -> usize {
         match &self.rows {
             Rows::None => 0,
@@ -943,6 +1186,7 @@ impl eframe::App for LogApp {
         if ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::O)) {
             self.open_dialog();
         }
+        self.handle_result_keys(ctx);
         self.pump(ctx);
         egui::TopBottomPanel::top("controls").show(ctx, |ui| {
             self.controls(ui);
@@ -1185,6 +1429,57 @@ fn line_digits(line_count: usize) -> usize {
     width.max(5)
 }
 
+fn result_id() -> egui::Id {
+    egui::Id::new("log_results")
+}
+
+fn ordered_span(anchor: TextPos, head: TextPos) -> (TextPos, TextPos) {
+    if (anchor.row, anchor.cursor) <= (head.row, head.cursor) {
+        (anchor, head)
+    } else {
+        (head, anchor)
+    }
+}
+
+/// 按字符下标取出选区。中间行整行保留，行与行之间用换行隔开。
+fn copy_lines(lines: &[impl AsRef<str>], anchor: TextPos, head: TextPos) -> Option<String> {
+    if lines.is_empty() {
+        return None;
+    }
+    let (start, end) = ordered_span(anchor, head);
+    if start.row == end.row && start.cursor == end.cursor {
+        return None;
+    }
+    let last = lines.len() - 1;
+    let start_row = start.row.min(last);
+    let end_row = end.row.min(last);
+    if start_row > end_row {
+        return None;
+    }
+    let mut out = String::new();
+    for row in start_row..=end_row {
+        let text = lines[row].as_ref();
+        let len = text.chars().count();
+        let from = if row == start.row {
+            start.cursor.min(len)
+        } else {
+            0
+        };
+        let to = if row == end.row {
+            end.cursor.min(len)
+        } else {
+            len
+        };
+        if row != start_row {
+            out.push('\n');
+        }
+        if to > from {
+            out.extend(text.chars().skip(from).take(to - from));
+        }
+    }
+    Some(out)
+}
+
 fn format_bytes(bytes: usize) -> String {
     if bytes >= 1024 * 1024 {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
@@ -1230,8 +1525,8 @@ fn load_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::{
-        exclusion_regex, find_position, mark_spans, row_at_y, step_hit, visual_line_count,
-        without_matches, Mark, Rows,
+        copy_lines, exclusion_regex, find_position, mark_spans, row_at_y, step_hit, visual_line_count,
+        without_matches, Mark, Rows, TextPos,
     };
     use logfilter::{Document, Matcher, Row, SearchKind};
     use std::sync::Arc;
@@ -1312,6 +1607,31 @@ mod tests {
         assert_eq!(step_hit(4, 4, true, |index| hits[index]), Some(1));
         assert_eq!(step_hit(4, 0, false, |index| hits[index]), Some(3));
         assert_eq!(step_hit(0, 0, true, |_| true), None);
+    }
+
+    #[test]
+    fn copy_keeps_a_character_span_across_lines() {
+        let lines = ["alpha", "中文", "gamma"];
+        let anchor = TextPos { row: 0, cursor: 2 };
+        let head = TextPos { row: 2, cursor: 3 };
+        assert_eq!(
+            copy_lines(&lines, anchor, head).as_deref(),
+            Some("pha\n中文\ngam")
+        );
+        assert_eq!(
+            copy_lines(&lines, head, anchor).as_deref(),
+            Some("pha\n中文\ngam")
+        );
+        assert_eq!(
+            copy_lines(
+                &lines,
+                TextPos { row: 1, cursor: 1 },
+                TextPos { row: 1, cursor: 2 }
+            )
+            .as_deref(),
+            Some("文")
+        );
+        assert!(copy_lines(&lines, anchor, anchor).is_none());
     }
 
     #[test]
