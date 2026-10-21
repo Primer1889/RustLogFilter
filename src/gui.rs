@@ -535,8 +535,35 @@ impl LogApp {
         self.set_rows(tab.rows);
     }
 
+    /// 关掉原文等于放下当前文件，过滤标签一并清掉，之后可以再打开另一份。
+    fn close_document(&mut self) {
+        self.load_id += 1;
+        self.filter_id += 1;
+        self.doc_id = self.load_id;
+        self.search_jobs.clear();
+        self.filtering = false;
+        self.loading = false;
+        self.excluding = false;
+        self.exclude_id = self.exclude_id.wrapping_add(1);
+        self.doc = None;
+        self.file_name.clear();
+        self.tabs.clear();
+        self.active = 0;
+        self.base_rows = Rows::None;
+        self.matcher = None;
+        self.matched = 0;
+        self.elapsed = None;
+        self.error.clear();
+        self.wrap = None;
+        self.set_rows(Rows::None);
+    }
+
     fn close_tab(&mut self, index: usize) {
-        if index == 0 || index >= self.tabs.len() {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if index == 0 {
+            self.close_document();
             return;
         }
         self.tabs.remove(index);
@@ -778,7 +805,7 @@ impl LogApp {
                         if response.clicked() && index != self.active {
                             activate = Some(index);
                         }
-                        if index > 0 && ui.small_button("×").clicked() {
+                        if ui.small_button("×").clicked() {
                             close = Some(index);
                         }
                     }

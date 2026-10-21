@@ -1,7 +1,7 @@
 ; 日志过滤的安装向导。
 ; AppId 必须保持不变，再次安装才会识别为同一程序并覆盖原目录里的文件。
 
-#define MyAppName "日志过滤"
+#define MyAppName "LogFilter"
 #define MyAppVersion "0.1.0"
 #define MyAppExeName "logfilter.exe"
 
@@ -16,7 +16,7 @@ DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 DisableWelcomePage=no
 OutputDir=..\dist
-OutputBaseFilename=日志过滤安装程序
+OutputBaseFilename=LogFilter
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -46,3 +46,17 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "启动{#MyAppName}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+procedure CurPageChanged(CurPageID: Integer);
+var
+  Dir: String;
+begin
+  if CurPageID = wpSelectDir then
+  begin
+    Dir := RemoveBackslashUnlessRoot(WizardForm.DirEdit.Text);
+    { 以前装在「日志过滤」目录时，改到同级的 LogFilter，避免向导还停在中文路径。 }
+    if ExtractFileName(Dir) = '日志过滤' then
+      WizardForm.DirEdit.Text := AddBackslash(ExtractFilePath(Dir)) + 'LogFilter';
+  end;
+end;

@@ -21,7 +21,7 @@ echo 正在生成安装包...
 if errorlevel 1 goto :package_failed
 
 echo.
-echo 安装包已生成：dist\日志过滤安装程序.exe
+echo 安装包已生成：dist\LogFilter.exe
 goto :done
 
 :no_cargo
