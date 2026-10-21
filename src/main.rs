@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -80,6 +82,9 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
+    // 窗口程序默认没有控制台。从已有终端做命令行过滤时，再挂回那个终端。
+    #[cfg(windows)]
+    attach_parent_console();
     let cli = Cli::parse();
     if cli.pattern.is_none() {
         if let Err(err) = gui::run() {
@@ -89,6 +94,71 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     finish(run(cli))
+}
+
+#[cfg(windows)]
+fn attach_parent_console() {
+    use std::ffi::{c_void, OsStr};
+    use std::os::windows::ffi::OsStrExt;
+
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    const OPEN_EXISTING: u32 = 3;
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+        fn SetStdHandle(n_std_handle: u32, handle: *mut c_void) -> i32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut c_void,
+            disposition: u32,
+            flags: u32,
+            template: *mut c_void,
+        ) -> *mut c_void;
+    }
+
+    fn open_console(path: &str, access: u32) -> *mut c_void {
+        let mut wide: Vec<u16> = OsStr::new(path).encode_wide().collect();
+        wide.push(0);
+        unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        }
+    }
+
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return;
+        }
+        let input = open_console("CONIN$", GENERIC_READ);
+        let output = open_console("CONOUT$", GENERIC_WRITE);
+        let error = open_console("CONOUT$", GENERIC_WRITE);
+        if !input.is_null() && input as isize != -1 {
+            SetStdHandle(STD_INPUT_HANDLE, input);
+        }
+        if !output.is_null() && output as isize != -1 {
+            SetStdHandle(STD_OUTPUT_HANDLE, output);
+        }
+        if !error.is_null() && error as isize != -1 {
+            SetStdHandle(STD_ERROR_HANDLE, error);
+        }
+    }
 }
 
 fn finish(result: Result<u8, Box<dyn std::error::Error>>) -> ExitCode {

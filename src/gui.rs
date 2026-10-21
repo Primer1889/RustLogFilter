@@ -17,11 +17,11 @@ pub fn run() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 760.0])
-            .with_title("日志过滤"),
+            .with_title("RustLogFilter"),
         ..Default::default()
     };
     eframe::run_native(
-        "日志过滤",
+        "RustLogFilter",
         options,
         Box::new(|cc| Ok(Box::new(LogApp::new(cc)))),
     )

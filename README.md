@@ -46,3 +46,11 @@
 ## 编译
 
 已安装 Rust 时，在项目目录执行 `cargo build --release`。
+
+## 安装
+
+双击 `dist\日志过滤安装程序.exe`，按向导安装。再运行一次同一个安装程序，会回到上次的目录并覆盖原来的程序。窗口还开着时，向导会提示先关闭。
+
+本机已安装 Inno Setup 6 时，编译安装包：
+
+`& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\logfilter.iss`
