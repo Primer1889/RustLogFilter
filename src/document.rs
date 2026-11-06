@@ -46,6 +46,89 @@ impl Document {
         self.bytes.len()
     }
 
+    /// 一个空行，用来新建可编辑的空白标签。
+    pub fn blank() -> Self {
+        Self {
+            bytes: Vec::new(),
+            starts: vec![0],
+        }
+    }
+
+    /// 用 `insert` 替换 `[start, end)` 指定的字符范围。位置是行号和行内字符下标。
+    /// 返回替换之后的光标位置。
+    pub fn edit(
+        &mut self,
+        start_line: usize,
+        start_char: usize,
+        end_line: usize,
+        end_char: usize,
+        insert: &str,
+    ) -> (usize, usize) {
+        if self.line_count() == 0 {
+            *self = Self::blank();
+        }
+        let (start_line, start_char, end_line, end_char) =
+            ordered_edit(self, start_line, start_char, end_line, end_char);
+        let mut start = self.char_byte(start_line, start_char);
+        let mut end = self.char_byte(end_line, end_char);
+        if end < start {
+            std::mem::swap(&mut start, &mut end);
+        }
+        let mut bytes = Vec::with_capacity(self.bytes.len() - (end - start) + insert.len());
+        bytes.extend_from_slice(&self.bytes[..start]);
+        bytes.extend_from_slice(insert.as_bytes());
+        bytes.extend_from_slice(&self.bytes[end..]);
+        *self = Self::from_bytes(bytes);
+        if self.line_count() == 0 {
+            *self = Self::blank();
+        }
+        let extra_lines = insert.bytes().filter(|byte| *byte == b'\n').count();
+        let caret_line = start_line + extra_lines;
+        let caret_char = if extra_lines == 0 {
+            start_char + insert.chars().count()
+        } else {
+            insert
+                .chars()
+                .rev()
+                .take_while(|ch| *ch != '\n')
+                .count()
+        };
+        let caret_line = caret_line.min(self.line_count().saturating_sub(1));
+        (caret_line, caret_char)
+    }
+
+    fn char_byte(&self, line: usize, chars: usize) -> usize {
+        let (content_start, content_end) = self.content_bounds(line);
+        match std::str::from_utf8(&self.bytes[content_start..content_end]) {
+            Ok(text) => {
+                let offset = text
+                    .char_indices()
+                    .nth(chars)
+                    .map(|(index, _)| index)
+                    .unwrap_or(text.len());
+                content_start + offset
+            }
+            Err(_) => content_start + chars.min(content_end - content_start),
+        }
+    }
+
+    fn content_bounds(&self, index: usize) -> (usize, usize) {
+        let start = self.starts[index] as usize;
+        let next = self
+            .starts
+            .get(index + 1)
+            .copied()
+            .unwrap_or(self.bytes.len() as u64) as usize;
+        let mut content_end = next;
+        if content_end > start && self.bytes[content_end - 1] == b'\n' {
+            content_end -= 1;
+        }
+        if content_end > start && self.bytes[content_end - 1] == b'\r' {
+            content_end -= 1;
+        }
+        (start, content_end)
+    }
+
     pub fn line(&self, index: usize) -> Cow<'_, str> {
         let bytes = self.line_bytes(index);
         match std::str::from_utf8(bytes) {
@@ -209,6 +292,30 @@ fn push(rows: &mut Vec<Row>, index: usize, indent: bool, last_emitted: &mut isiz
     *last_emitted = index as isize;
 }
 
+fn ordered_edit(
+    doc: &Document,
+    mut a_line: usize,
+    mut a_char: usize,
+    mut b_line: usize,
+    mut b_char: usize,
+) -> (usize, usize, usize, usize) {
+    if (b_line, b_char) < (a_line, a_char) {
+        std::mem::swap(&mut a_line, &mut b_line);
+        std::mem::swap(&mut a_char, &mut b_char);
+    }
+    let last = doc.line_count().saturating_sub(1);
+    a_line = a_line.min(last);
+    b_line = b_line.min(last);
+    let a_len = doc.line(a_line).chars().count();
+    let b_len = doc.line(b_line).chars().count();
+    a_char = a_char.min(a_len);
+    b_char = b_char.min(b_len);
+    if a_line == b_line && b_char < a_char {
+        std::mem::swap(&mut a_char, &mut b_char);
+    }
+    (a_line, a_char, b_line, b_char)
+}
+
 fn push_unchecked(rows: &mut Vec<Row>, index: usize, indent: bool) {
     rows.push(Row {
         index: index as u32,
@@ -335,5 +442,25 @@ mod tests {
         assert_eq!(filtered.matched, 20_000);
         assert!(filtered.rows.len() > filtered.matched as usize);
         assert_eq!(doc.line(0).as_ref(), "ERROR 0");
+    }
+
+    #[test]
+    fn edit_inserts_and_splits_lines() {
+        let mut doc = Document::from_bytes(b"ab\ncd".to_vec());
+        assert_eq!(doc.edit(0, 1, 0, 1, "X"), (0, 2));
+        assert_eq!(doc.line(0).as_ref(), "aXb");
+        assert_eq!(doc.edit(0, 2, 0, 2, "\n"), (1, 0));
+        assert_eq!(doc.line(0).as_ref(), "aX");
+        assert_eq!(doc.line(1).as_ref(), "b");
+        assert_eq!(doc.edit(0, 2, 1, 0, ""), (0, 2));
+        assert_eq!(doc.line(0).as_ref(), "aXb");
+        assert_eq!(doc.line(1).as_ref(), "cd");
+    }
+
+    #[test]
+    fn blank_document_accepts_text() {
+        let mut doc = Document::blank();
+        assert_eq!(doc.edit(0, 0, 0, 0, "你好"), (0, 2));
+        assert_eq!(doc.line(0).as_ref(), "你好");
     }
 }

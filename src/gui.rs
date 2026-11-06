@@ -12,6 +12,7 @@ const FONT_SIZE: f32 = 14.0;
 const INDENT: f32 = 16.0;
 const NUMBER_GAP: f32 = 10.0;
 const ROW_GAP: f32 = 2.0;
+const SELECTION_BG: egui::Color32 = egui::Color32::from_rgb(38, 79, 120);
 
 pub fn run() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -37,6 +38,8 @@ struct LogApp {
     find_jump: Option<usize>,
     /// 结果文本里的选区。锚点和活动端可以跨多行。
     selection: Option<Selection>,
+    /// 键盘编辑后把光标滚进窗口。
+    follow_caret: bool,
     find_query: u64,
     find_total: Option<u64>,
     /// `before[i]` 是第 i 行之前已经出现的高亮次数。
@@ -56,6 +59,8 @@ struct LogApp {
     /// 一行被窗口折成多行时，在最后一行后面再空出的行数。
     wrap_blanks: u32,
     doc: Option<Arc<Document>>,
+    /// 打开的文件。空白标签不使用它。
+    file_doc: Option<Arc<Document>>,
     doc_id: u64,
     file_name: String,
     /// 查找过滤之后、去掉之前的结果。
@@ -90,12 +95,21 @@ struct WrapLayout {
     line_numbers: bool,
     pixels: u32,
     blanks: u32,
+    /// 已量过的行的起始 y。长度是 `measured + 1`，最后一项是下一段的起点。
+    /// 还没量到的行不占位置，按 `slot` 推算，避免打开大文件时先分配整表。
     prefix: Vec<f32>,
+    /// 已经按真实折行量过的行数。剩下的先用统一行高。
+    measured: usize,
+    count: usize,
+    slot: f32,
     row_height: f32,
     plain_width: f32,
     indent_width: f32,
     number_width: f32,
     digits: usize,
+    ascii: [f32; 128],
+    widest: f32,
+    extra: HashMap<char, f32>,
 }
 
 #[derive(Clone)]
@@ -147,6 +161,15 @@ struct ResultTab {
     matched: u64,
     elapsed: Option<Duration>,
     error: String,
+    text: TabText,
+}
+
+#[derive(Clone)]
+enum TabText {
+    /// 当前打开的文件。
+    File,
+    /// 空白页或已改过的过滤结果，文本只属于这个标签。
+    Own(Arc<Document>),
 }
 
 struct SearchJob {
@@ -180,6 +203,7 @@ impl LogApp {
             find_row: None,
             find_jump: None,
             selection: None,
+            follow_caret: false,
             find_query: 0,
             find_total: None,
             find_before: Vec::new(),
@@ -197,6 +221,7 @@ impl LogApp {
             after: 0,
             wrap_blanks: 1,
             doc: None,
+            file_doc: None,
             doc_id: 0,
             file_name: String::new(),
             base_rows: Rows::None,
@@ -422,7 +447,9 @@ impl LogApp {
             matched,
             elapsed: Some(Duration::ZERO),
             error: String::new(),
+            text: TabText::File,
         }];
+        self.file_doc = self.doc.clone();
         self.active = 0;
         self.base_rows = Rows::All;
         self.matched = matched;
@@ -499,6 +526,10 @@ impl LogApp {
             Err(err) => (Rows::Filtered(Arc::new(Vec::new())), None, 0, err),
         };
         self.tab_seq += 1;
+        let text = match self.tabs.get(self.active).map(|tab| &tab.text) {
+            Some(TabText::Own(doc)) => TabText::Own(doc.clone()),
+            _ => TabText::File,
+        };
         self.tabs.push(ResultTab {
             id: self.tab_seq,
             title,
@@ -508,6 +539,7 @@ impl LogApp {
             matched,
             elapsed: Some(done.elapsed),
             error: error.clone(),
+            text,
         });
         self.active = self.tabs.len() - 1;
         self.base_rows = base.clone();
@@ -527,6 +559,11 @@ impl LogApp {
         }
         let tab = self.tabs[index].clone();
         self.active = index;
+        self.doc = match &tab.text {
+            TabText::File => self.file_doc.clone(),
+            TabText::Own(doc) => Some(doc.clone()),
+        };
+        self.doc_id = self.doc_id.wrapping_add(1);
         self.base_rows = tab.base_rows;
         self.matcher = tab.matcher;
         self.matched = tab.matched;
@@ -546,6 +583,7 @@ impl LogApp {
         self.excluding = false;
         self.exclude_id = self.exclude_id.wrapping_add(1);
         self.doc = None;
+        self.file_doc = None;
         self.file_name.clear();
         self.tabs.clear();
         self.active = 0;
@@ -562,16 +600,314 @@ impl LogApp {
         if index >= self.tabs.len() {
             return;
         }
-        if index == 0 {
-            self.close_document();
+        if index == 0 && matches!(self.tabs[0].text, TabText::File) {
+            self.drop_file_keep_scratch();
             return;
         }
         self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            self.close_document();
+            return;
+        }
         if self.active == index {
             self.activate(index.min(self.tabs.len() - 1));
         } else if self.active > index {
             self.active -= 1;
         }
+    }
+
+    fn drop_file_keep_scratch(&mut self) {
+        self.search_jobs.clear();
+        self.filtering = false;
+        self.excluding = false;
+        self.exclude_id = self.exclude_id.wrapping_add(1);
+        self.file_doc = None;
+        self.file_name.clear();
+        self.tabs.retain(|tab| matches!(tab.text, TabText::Own(_)));
+        self.wrap = None;
+        if self.tabs.is_empty() {
+            self.close_document();
+            return;
+        }
+        self.activate(0);
+    }
+
+    fn add_blank_tab(&mut self) {
+        self.tab_seq += 1;
+        let used = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.title == "空白" || tab.title.starts_with("空白 "))
+            .count();
+        let title = if used == 0 {
+            "空白".to_owned()
+        } else {
+            format!("空白 {}", used + 1)
+        };
+        let doc = Arc::new(Document::blank());
+        self.tabs.push(ResultTab {
+            id: self.tab_seq,
+            title,
+            base_rows: Rows::All,
+            rows: Rows::All,
+            matcher: None,
+            matched: 0,
+            elapsed: None,
+            error: String::new(),
+            text: TabText::Own(doc),
+        });
+        self.activate(self.tabs.len() - 1);
+        self.selection = Some(Selection {
+            anchor: TextPos { row: 0, cursor: 0 },
+            head: TextPos { row: 0, cursor: 0 },
+        });
+    }
+
+    /// 过滤结果一开始只存行号。开始编辑时复制成这个标签自己的文本。
+    fn materialize_filtered(&mut self) {
+        if !matches!(self.rows, Rows::Filtered(_)) {
+            return;
+        }
+        let Some(doc) = self.doc.clone() else {
+            return;
+        };
+        let mut text = String::new();
+        let count = self.row_count();
+        for index in 0..count {
+            if index > 0 {
+                text.push('\n');
+            }
+            if let Some((line, _)) = self.row_at(index) {
+                if (line as usize) < doc.line_count() {
+                    text.push_str(doc.line(line as usize).as_ref());
+                }
+            }
+        }
+        let owned = Arc::new(if text.is_empty() {
+            Document::blank()
+        } else {
+            Document::from_bytes(text.into_bytes())
+        });
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.text = TabText::Own(owned.clone());
+            tab.base_rows = Rows::All;
+            tab.rows = Rows::All;
+        }
+        self.doc = Some(owned);
+        self.base_rows = Rows::All;
+        self.rows = Rows::All;
+    }
+
+    fn apply_edit(&mut self, start: TextPos, end: TextPos, insert: &str) {
+        if self.doc.is_none() {
+            if insert.is_empty() {
+                return;
+            }
+            self.add_blank_tab();
+        }
+        self.materialize_filtered();
+        let (start, end) = if (end.row, end.cursor) < (start.row, start.cursor) {
+            (end, start)
+        } else {
+            (start, end)
+        };
+        let is_file = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| matches!(tab.text, TabText::File));
+        let mut arc = if is_file {
+            let Some(arc) = self.file_doc.take() else {
+                return;
+            };
+            self.doc = None;
+            arc
+        } else {
+            let Some(tab) = self.tabs.get_mut(self.active) else {
+                return;
+            };
+            match &mut tab.text {
+                TabText::Own(slot) => {
+                    let arc = std::mem::replace(slot, Arc::new(Document::blank()));
+                    self.doc = None;
+                    arc
+                }
+                TabText::File => return,
+            }
+        };
+        let start_line = start.row;
+        let end_line = end.row;
+        let start_char = start.cursor;
+        let end_char = end.cursor;
+        let inserted_newlines = insert.bytes().filter(|byte| *byte == b'\n').count() as u32;
+        let (caret_line, caret_char) =
+            Arc::make_mut(&mut arc).edit(start_line, start_char, end_line, end_char, insert);
+        self.doc_id = self.doc_id.wrapping_add(1);
+        self.doc = Some(arc.clone());
+        if is_file {
+            self.file_doc = Some(arc);
+            self.remap_file_rows(start_line as u32, start_char, end_line as u32, end_char, inserted_newlines);
+        } else if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.text = TabText::Own(arc);
+        }
+        let caret = TextPos {
+            row: caret_line,
+            cursor: caret_char,
+        };
+        self.set_rows(self.rows.clone());
+        self.selection = Some(Selection {
+            anchor: caret,
+            head: caret,
+        });
+        self.follow_caret = true;
+    }
+
+    fn remap_file_rows(
+        &mut self,
+        start_line: u32,
+        start_char: usize,
+        end_line: u32,
+        end_char: usize,
+        inserted_newlines: u32,
+    ) {
+        for tab in &mut self.tabs {
+            if !matches!(tab.text, TabText::File) {
+                continue;
+            }
+            remap_rows(&mut tab.base_rows, start_line, start_char, end_line, end_char, inserted_newlines);
+            remap_rows(&mut tab.rows, start_line, start_char, end_line, end_char, inserted_newlines);
+        }
+        remap_rows(&mut self.base_rows, start_line, start_char, end_line, end_char, inserted_newlines);
+        remap_rows(&mut self.rows, start_line, start_char, end_line, end_char, inserted_newlines);
+    }
+
+    fn move_caret(&mut self, next: TextPos, extend: bool) {
+        let anchor = if extend {
+            self.selection.map(|selection| selection.anchor).unwrap_or(next)
+        } else {
+            next
+        };
+        self.selection = Some(Selection { anchor, head: next });
+        self.follow_caret = true;
+    }
+
+    fn backspace(&mut self) {
+        let Some(selection) = self.selection else {
+            self.apply_edit(
+                TextPos { row: 0, cursor: 0 },
+                TextPos { row: 0, cursor: 0 },
+                "",
+            );
+            return;
+        };
+        let (start, end) = ordered_span(selection.anchor, selection.head);
+        if start != end {
+            self.apply_edit(start, end, "");
+            return;
+        }
+        if end.cursor > 0 {
+            self.apply_edit(
+                TextPos {
+                    row: end.row,
+                    cursor: end.cursor - 1,
+                },
+                end,
+                "",
+            );
+        } else if end.row > 0 {
+            let prev = end.row - 1;
+            self.apply_edit(
+                TextPos {
+                    row: prev,
+                    cursor: self.line_chars(prev),
+                },
+                end,
+                "",
+            );
+        }
+    }
+
+    fn delete_forward(&mut self) {
+        let Some(selection) = self.selection else {
+            return;
+        };
+        let (start, end) = ordered_span(selection.anchor, selection.head);
+        if start != end {
+            self.apply_edit(start, end, "");
+            return;
+        }
+        let len = self.line_chars(end.row);
+        if end.cursor < len {
+            self.apply_edit(
+                end,
+                TextPos {
+                    row: end.row,
+                    cursor: end.cursor + 1,
+                },
+                "",
+            );
+        } else if end.row + 1 < self.row_count() {
+            self.apply_edit(end, TextPos { row: end.row + 1, cursor: 0 }, "");
+        }
+    }
+
+    fn arrow_caret(&mut self, key: egui::Key, extend: bool) {
+        let current = self
+            .selection
+            .map(|selection| selection.head)
+            .unwrap_or(TextPos { row: 0, cursor: 0 });
+        let count = self.row_count().max(1);
+        let row = current.row.min(count - 1);
+        let len = self.line_chars(row);
+        let next = match key {
+            egui::Key::ArrowLeft => {
+                if current.cursor > 0 {
+                    TextPos {
+                        row,
+                        cursor: current.cursor - 1,
+                    }
+                } else if row > 0 {
+                    TextPos {
+                        row: row - 1,
+                        cursor: self.line_chars(row - 1),
+                    }
+                } else {
+                    TextPos { row: 0, cursor: 0 }
+                }
+            }
+            egui::Key::ArrowRight => {
+                if current.cursor < len {
+                    TextPos {
+                        row,
+                        cursor: current.cursor + 1,
+                    }
+                } else if row + 1 < self.row_count() {
+                    TextPos {
+                        row: row + 1,
+                        cursor: 0,
+                    }
+                } else {
+                    TextPos { row, cursor: len }
+                }
+            }
+            egui::Key::ArrowUp => {
+                let row = row.saturating_sub(1);
+                TextPos {
+                    row,
+                    cursor: current.cursor.min(self.line_chars(row)),
+                }
+            }
+            egui::Key::ArrowDown => {
+                let row = (row + 1).min(self.row_count().saturating_sub(1));
+                TextPos {
+                    row,
+                    cursor: current.cursor.min(self.line_chars(row)),
+                }
+            }
+            egui::Key::Home => TextPos { row, cursor: 0 },
+            egui::Key::End => TextPos { row, cursor: len },
+            _ => current,
+        };
+        self.move_caret(next, extend);
     }
 
     fn pump(&mut self, ctx: &egui::Context) {
@@ -666,9 +1002,12 @@ impl LogApp {
                 self.open_dialog();
             }
             if let Some(doc) = &self.doc {
+                let name = match self.tabs.get(self.active) {
+                    Some(tab) if matches!(tab.text, TabText::Own(_)) => tab.title.clone(),
+                    _ => self.file_name.clone(),
+                };
                 ui.label(format!(
-                    "{}    {}    {} 行",
-                    self.file_name,
+                    "{name}    {}    {} 行",
                     format_bytes(doc.len_bytes()),
                     doc.line_count()
                 ));
@@ -684,6 +1023,7 @@ impl LogApp {
             ui.label("查找");
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.pattern)
+                    .id(pattern_edit_id())
                     .hint_text(if self.regex {
                         "正则，回车后在新标签打开"
                     } else {
@@ -702,6 +1042,7 @@ impl LogApp {
             ui.label("去掉");
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.exclude)
+                    .id(exclude_edit_id())
                     .hint_text("从当前结果去掉，多项用 | 分开")
                     .desired_width(f32::INFINITY),
             );
@@ -714,6 +1055,7 @@ impl LogApp {
             ui.label("高亮");
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.find)
+                    .id(find_edit_id())
                     .hint_text("在当前结果里标出。回车跳到下一处")
                     .desired_width(f32::INFINITY),
             );
@@ -788,12 +1130,10 @@ impl LogApp {
     }
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
-        if self.tabs.is_empty() {
-            return;
-        }
         ui.separator();
         let mut activate = None;
         let mut close = None;
+        let mut blank = false;
         egui::ScrollArea::horizontal()
             .id_salt("result_tabs")
             .show(ui, |ui| {
@@ -809,12 +1149,18 @@ impl LogApp {
                             close = Some(index);
                         }
                     }
+                    if ui.button("+").on_hover_text("空白标签").clicked() {
+                        blank = true;
+                    }
                 });
             });
         if let Some(index) = close {
             self.close_tab(index);
         } else if let Some(index) = activate {
             self.activate(index);
+        } else if blank {
+            self.add_blank_tab();
+            ui.memory_mut(|memory| memory.request_focus(result_id()));
         }
     }
 
@@ -832,7 +1178,7 @@ impl LogApp {
                 if self.doc.is_none() {
                     ui.vertical_centered(|ui| {
                         ui.label("把日志文件拖到这里，或点击「打开文件」");
-                        ui.weak("也可以点这里后按 Ctrl+V，把剪贴板内容当作当前文本");
+                        ui.weak("也可以点「+」新建空白页，或直接按 Ctrl+V 粘贴");
                     });
                 } else {
                     ui.label(if self.active == 0 {
@@ -875,57 +1221,26 @@ impl LogApp {
                 && layout.pixels == pixels
                 && layout.blanks == self.wrap_blanks
         });
-        if fresh {
-            return;
-        }
-
+        if !fresh {
         let digits = line_digits(doc.line_count());
         let font = monospace_font();
-        let rows = self.rows.clone();
         let line_numbers = self.line_numbers;
-        let wrap_blanks = self.wrap_blanks;
         let count = self.row_count();
-        let (row_height, number_width, prefix) = ctx.fonts(|fonts| {
-            let row_height = fonts.row_height(&font);
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let (row_height, number_width, ascii, widest) = ctx.fonts(|fonts| {
+            let row_height = (fonts.row_height(&font) * ppp).round().max(1.0) / ppp;
             let digit_width = fonts.glyph_width(&font, '0');
             let number_width = if line_numbers {
                 digits as f32 * digit_width + NUMBER_GAP
             } else {
                 0.0
             };
-            let plain_width = (width - number_width).max(8.0);
-            let indent_width = (plain_width - INDENT).max(8.0);
             let mut ascii = [0.0f32; 128];
             for (i, slot) in ascii.iter_mut().enumerate() {
                 *slot = fonts.glyph_width(&font, char::from_u32(i as u32).unwrap_or(' '));
             }
-            let mut extra = HashMap::<char, f32>::new();
-            let mut prefix = Vec::with_capacity(count + 1);
-            let mut y = 0.0;
-            prefix.push(0.0);
-            for index in 0..count {
-                let Some((line_index, indent)) = row_of(&rows, index) else {
-                    y += row_height + ROW_GAP;
-                    prefix.push(y);
-                    continue;
-                };
-                let text_width = if indent { indent_width } else { plain_width };
-                let text = doc.line(line_index as usize);
-                let lines = visual_line_count(text.as_ref(), text_width + 0.5, |ch| {
-                    if (ch as u32) < 128 {
-                        ascii[ch as usize]
-                    } else {
-                        *extra
-                            .entry(ch)
-                            .or_insert_with(|| fonts.glyph_width(&font, ch))
-                    }
-                });
-                y += lines as f32 * row_height
-                    + ROW_GAP
-                    + trailing_blank_lines(lines, wrap_blanks) as f32 * row_height;
-                prefix.push(y);
-            }
-            (row_height, number_width, prefix)
+            let widest = ascii.iter().copied().fold(1.0f32, f32::max);
+            (row_height, number_width, ascii, widest)
         });
         let plain_width = (width - number_width).max(8.0);
         self.wrap = Some(WrapLayout {
@@ -935,34 +1250,173 @@ impl LogApp {
             line_numbers,
             pixels,
             blanks: self.wrap_blanks,
-            prefix,
+            prefix: vec![0.0],
+            measured: 0,
+            count,
+            slot: row_height + ROW_GAP,
             row_height,
             plain_width,
             indent_width: (plain_width - INDENT).max(8.0),
             number_width,
             digits,
+            ascii,
+            widest,
+            extra: HashMap::new(),
         });
+        }
+        self.measure_rows(ctx, &doc);
     }
 
-    fn paint_visible(&mut self, ui: &mut egui::Ui, viewport: egui::Rect) {
-        let Some(total) = self.wrap.as_ref().and_then(|layout| layout.prefix.last().copied())
-        else {
+    /// 每帧只量一小段，窗口可以先画出来。
+    fn measure_rows(&mut self, ctx: &egui::Context, doc: &Document) {
+        let count = self.row_count();
+        let Some(layout) = &self.wrap else {
             return;
         };
-        ui.set_min_height(total);
-        let count = self
+        if layout.measured >= count {
+            return;
+        }
+        let font = monospace_font();
+        let start = layout.measured;
+        let deadline = Instant::now() + Duration::from_millis(4);
+        let end = count.min(start.saturating_add(8_000));
+        let rows = self.rows.clone();
+        let mut heights = Vec::with_capacity(end - start);
+        let mut index = start;
+        while index < end {
+            if index > start && index % 64 == 0 && Instant::now() >= deadline {
+                break;
+            }
+            heights.push(self.estimate_row_height(ctx, doc, &rows, index, &font));
+            index += 1;
+        }
+        self.apply_heights(start, &heights);
+        let measured = self
             .wrap
             .as_ref()
             .map(|layout| layout.prefix.len().saturating_sub(1))
-            .unwrap_or(0);
+            .unwrap_or(start);
+        if let Some(layout) = &mut self.wrap {
+            layout.measured = measured;
+        }
+        if measured < count {
+            ctx.request_repaint();
+        }
+    }
+
+    fn estimate_row_height(
+        &mut self,
+        ctx: &egui::Context,
+        doc: &Document,
+        rows: &Rows,
+        index: usize,
+        font: &egui::FontId,
+    ) -> f32 {
+        let Some(layout) = self.wrap.as_ref() else {
+            return FONT_SIZE + ROW_GAP;
+        };
+        let Some((line_index, indent)) = row_of(rows, index) else {
+            return layout.row_height + ROW_GAP;
+        };
+        if (line_index as usize) >= doc.line_count() {
+            return layout.row_height + ROW_GAP;
+        }
+        let text_width = if indent {
+            layout.indent_width
+        } else {
+            layout.plain_width
+        };
+        let row_height = layout.row_height;
+        let blanks = layout.blanks;
+        let widest = layout.widest;
+        let ascii = layout.ascii;
+        let text = doc.line(line_index as usize);
+        let lines = if (text.len() as f32) * widest <= text_width && text.is_ascii() {
+            1
+        } else {
+            let layout = self.wrap.as_mut().expect("wrap layout");
+            let mut width_of = |ch: char| {
+                if (ch as u32) < 128 {
+                    ascii[ch as usize]
+                } else if let Some(width) = layout.extra.get(&ch) {
+                    *width
+                } else {
+                    let width = ctx.fonts(|fonts| fonts.glyph_width(font, ch));
+                    layout.extra.insert(ch, width);
+                    width
+                }
+            };
+            // 超长行只抽样，避免一行几兆字节把这一帧量完。
+            if text.len() > 8_192 {
+                let mut end = 8_192.min(text.len());
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if end == 0 {
+                    1
+                } else {
+                    let sample = visual_line_count(&text[..end], text_width, &mut width_of);
+                    let scaled = (sample as f64) * (text.len() as f64) / (end as f64);
+                    scaled.ceil().clamp(1.0, u32::MAX as f64) as u32
+                }
+            } else {
+                visual_line_count(text.as_ref(), text_width, &mut width_of)
+            }
+        };
+        lines as f32 * row_height
+            + ROW_GAP
+            + trailing_blank_lines(lines, blanks) as f32 * row_height
+    }
+
+    fn apply_heights(&mut self, start: usize, heights: &[f32]) {
+        let Some(layout) = &mut self.wrap else {
+            return;
+        };
+        if heights.is_empty() || start + 1 != layout.prefix.len() {
+            return;
+        }
+        if layout.prefix.capacity() < layout.prefix.len() + heights.len() {
+            layout.prefix.reserve(8_192);
+        }
+        let mut y = layout.prefix[start];
+        for height in heights {
+            y += *height;
+            layout.prefix.push(y);
+        }
+    }
+
+    fn paint_visible(&mut self, ui: &mut egui::Ui, viewport: egui::Rect) {
+        let Some(total) = self.wrap.as_ref().map(|layout| {
+            row_y(&layout.prefix, layout.count, layout.slot, layout.count)
+        }) else {
+            return;
+        };
+        ui.set_min_height(total);
+        let count = self.wrap.as_ref().map(|layout| layout.count).unwrap_or(0);
         if count == 0 {
             return;
         }
         self.interact_selection(ui);
+        if self.follow_caret {
+            self.follow_caret = false;
+            if let Some(selection) = self.selection {
+                let row = selection.head.row;
+                let outside = self.wrap.as_ref().is_some_and(|layout| {
+                    let top = row_y(&layout.prefix, layout.count, layout.slot, row);
+                    let bottom = top + row_slot_height(&layout.prefix, layout.slot, row);
+                    top < viewport.min.y || bottom > viewport.max.y
+                });
+                if outside {
+                    self.scroll_row_to_top(ui, row);
+                }
+            }
+        }
         let start = self
             .wrap
             .as_ref()
-            .map(|layout| row_at_y(&layout.prefix, viewport.min.y))
+            .map(|layout| {
+                row_index_at(&layout.prefix, layout.count, layout.slot, viewport.min.y)
+            })
             .unwrap_or(0);
         self.visible_row = start;
         if let Some(row) = self.find_jump.take() {
@@ -971,24 +1425,43 @@ impl LogApp {
         let mut y = self
             .wrap
             .as_ref()
-            .map(|layout| layout.prefix[start])
+            .map(|layout| row_y(&layout.prefix, layout.count, layout.slot, start))
             .unwrap_or(0.0);
         let content_top = ui.max_rect().top();
         let left = ui.max_rect().left();
+        let ppp = ui.pixels_per_point().max(1.0);
+        let focused = ui.memory(|memory| memory.has_focus(result_id()));
+        let selection = self.selection;
         let mut index = start;
         while index < count && y < viewport.max.y + self.wrap.as_ref().map(|layout| layout.row_height).unwrap_or(0.0)
         {
-            let (galley, number, indent, text_x) = self.row_galleys(ui, index);
-            let text_height = galley.size().y;
             let row_height = self
                 .wrap
                 .as_ref()
                 .map(|layout| layout.row_height)
-                .unwrap_or(text_height);
-            let extra = trailing_blank_lines(galley.rows.len() as u32, self.wrap_blanks) as f32
-                * row_height;
-            let height = text_height + ROW_GAP + extra;
-            let top = content_top + y;
+                .unwrap_or(FONT_SIZE);
+            let mut height = self
+                .wrap
+                .as_ref()
+                .map(|layout| row_slot_height(&layout.prefix, layout.slot, index))
+                .unwrap_or(row_height + ROW_GAP);
+            let slot_lines = ((height - ROW_GAP) / row_height).floor().max(1.0) as u32;
+            let last_visible = ((viewport.max.y - y) / row_height).ceil().max(1.0) as u32;
+            let take = last_visible.min(slot_lines).saturating_add(2).clamp(1, 512);
+            let drawn = self.layout_row(ui, index, take);
+            let text_height = (height - ROW_GAP).max(row_height);
+            let top = snap_px(content_top + y, ppp);
+            let text_x = snap_px(drawn.text_x, ppp);
+            if focused && selection.is_some_and(|selection| selection.head.row == index) {
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(left, top),
+                        egui::vec2(ui.max_rect().width(), text_height.max(row_height)),
+                    ),
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                );
+            }
             if self.find_row == Some(index) {
                 ui.painter().rect_filled(
                     egui::Rect::from_min_size(
@@ -999,57 +1472,103 @@ impl LogApp {
                     egui::Color32::from_rgba_unmultiplied(86, 196, 214, 40),
                 );
             }
-            let mut x = left;
-            if indent {
-                x += INDENT;
+            let mut gutter = left;
+            if drawn.indent {
+                gutter += INDENT;
             }
-            if let Some(number) = number {
+            if let Some(number) = &drawn.number {
                 ui.painter().galley(
-                    egui::pos2(x, top),
-                    number,
+                    egui::pos2(snap_px(gutter, ppp), top),
+                    number.clone(),
                     ui.visuals().weak_text_color(),
                 );
             }
-            let mut galley = galley;
-            if let Some((from, to)) = self.selection_on_row(index, galley.end().index) {
-                let range = egui::text_selection::CCursorRange::two(
-                    egui::text::CCursor::new(from),
-                    egui::text::CCursor::new(to),
-                );
-                egui::text_selection::visuals::paint_text_selection(
-                    &mut galley,
-                    ui.visuals(),
-                    &range,
-                    None,
+            let first_piece = piece_at_y(&drawn.pieces, viewport.min.y - y, row_height);
+            let last_piece = piece_at_y(&drawn.pieces, viewport.max.y - y, row_height);
+            let visible = (first_piece..=last_piece)
+                .filter_map(|piece_index| {
+                    drawn.pieces.get(piece_index).map(|_| {
+                        (piece_index, self.layout_piece(ui, &drawn, piece_index))
+                    })
+                })
+                .collect::<Vec<_>>();
+            if let Some(selection) = selection {
+                paint_editor_selection(
+                    ui.painter(),
+                    &drawn.pieces,
+                    &visible,
+                    text_x,
+                    top,
+                    row_height,
+                    ppp,
+                    index,
+                    selection,
+                    ui.max_rect().right(),
                 );
             }
-            ui.painter()
-                .galley(egui::pos2(text_x, top), galley, egui::Color32::WHITE);
-            self.note_height(index, height);
+            for (piece_index, galley) in &visible {
+                let piece = &drawn.pieces[*piece_index];
+                let origin = egui::pos2(
+                    snap_px(text_x + piece.x, ppp),
+                    snap_px(top + *piece_index as f32 * row_height, ppp),
+                );
+                ui.painter()
+                    .galley(origin, galley.clone(), egui::Color32::WHITE);
+            }
+            if focused
+                && selection.is_some_and(|selection| {
+                    selection.anchor == selection.head && selection.head.row == index
+                })
+            {
+                let cursor = selection.map(|selection| selection.head.cursor).unwrap_or(0);
+                let piece_index = piece_at_cursor(&drawn.pieces, cursor);
+                if let Some(piece) = drawn.pieces.get(piece_index) {
+                    let galley = visible
+                        .iter()
+                        .find(|(index, _)| *index == piece_index)
+                        .map(|(_, galley)| galley.clone())
+                        .unwrap_or_else(|| self.layout_piece(ui, &drawn, piece_index));
+                    let local = cursor
+                        .saturating_sub(piece.char_start)
+                        .min(piece.char_end.saturating_sub(piece.char_start));
+                    let rect = galley.pos_from_cursor(egui::text::CCursor::new(local));
+                    let x = ((text_x + piece.x + rect.min.x) * ppp).floor() / ppp;
+                    let caret_y = snap_px(top + piece_index as f32 * row_height, ppp);
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            egui::pos2(x, caret_y),
+                            egui::vec2((2.0 / ppp).max(1.0 / ppp), row_height),
+                        ),
+                        0.0,
+                        egui::Color32::from_rgb(236, 242, 248),
+                    );
+                }
+            }
+            if drawn.complete {
+                let visual = drawn.pieces.len().max(1) as u32;
+                height = visual as f32 * row_height
+                    + ROW_GAP
+                    + trailing_blank_lines(visual, self.wrap_blanks) as f32 * row_height;
+                self.note_height(index, height);
+            }
             y += height;
             index += 1;
         }
-        if let Some(total) = self.wrap.as_ref().and_then(|layout| layout.prefix.last().copied()) {
+        if let Some(total) = self.wrap.as_ref().map(|layout| {
+            row_y(&layout.prefix, layout.count, layout.slot, layout.count)
+        }) {
             ui.set_min_height(total);
         }
     }
 
-    fn row_galleys(
-        &self,
-        ui: &egui::Ui,
-        index: usize,
-    ) -> (
-        std::sync::Arc<egui::Galley>,
-        Option<std::sync::Arc<egui::Galley>>,
-        bool,
-        f32,
-    ) {
+    fn layout_row(&self, ui: &egui::Ui, index: usize, take: u32) -> DrawnRow {
         let layout = self.wrap.as_ref().expect("wrap layout");
         let (line_index, indent) = self.row_at(index).unwrap_or((0, false));
         let text = self
             .doc
             .as_ref()
-            .map(|doc| doc.line(line_index as usize))
+            .filter(|doc| (line_index as usize) < doc.line_count())
+            .map(|doc| doc.line(line_index as usize).into_owned())
             .unwrap_or_default();
         let text_width = if indent {
             layout.indent_width
@@ -1059,27 +1578,41 @@ impl LogApp {
         let filter_ranges = self
             .matcher
             .as_ref()
-            .map(|matcher| matcher.hit_ranges(text.as_ref()))
+            .map(|matcher| matcher.hit_ranges(text.as_str()))
             .unwrap_or_default();
         let find_ranges = self
             .find_matcher
             .as_ref()
-            .map(|matcher| matcher.hit_ranges(text.as_ref()))
+            .map(|matcher| matcher.hit_ranges(text.as_str()))
             .unwrap_or_default();
-        let galley = ui.fonts(|fonts| {
-            fonts.layout_job(highlight_job(
-                text.as_ref(),
-                &filter_ranges,
-                &find_ranges,
+        let font = monospace_font();
+        let row_height = layout.row_height;
+        let (pieces, complete) = ui.fonts(|fonts| {
+            let mut pieces = Vec::new();
+            let (_count, complete) = for_each_wrap_piece(
+                &text,
                 text_width,
-            ))
+                &mut |ch| fonts.glyph_width(&font, ch),
+                0,
+                take,
+                |b0, b1, c0, c1, x| {
+                    pieces.push(DrawnPiece {
+                        byte_start: b0,
+                        byte_end: b1,
+                        char_start: c0,
+                        char_end: c1,
+                        x,
+                    });
+                },
+            );
+            (pieces, complete)
         });
         let number = if self.line_numbers {
             let digits = layout.digits;
             Some(ui.fonts(|fonts| {
                 fonts.layout_no_wrap(
                     format!("{:>digits$}", line_index + 1),
-                    monospace_font(),
+                    font,
                     ui.visuals().weak_text_color(),
                 )
             }))
@@ -1093,18 +1626,43 @@ impl LogApp {
             } else {
                 0.0
             };
-        (galley, number, indent, text_x)
+        DrawnRow {
+            pieces,
+            number,
+            indent,
+            text_x,
+            text,
+            filter: filter_ranges,
+            find: find_ranges,
+            row_height,
+            complete,
+        }
+    }
+
+    fn layout_piece(&self, ui: &egui::Ui, row: &DrawnRow, index: usize) -> std::sync::Arc<egui::Galley> {
+        let piece = &row.pieces[index];
+        let filter = shifted_ranges(&row.filter, piece.byte_start, piece.byte_end);
+        let find = shifted_ranges(&row.find, piece.byte_start, piece.byte_end);
+        ui.fonts(|fonts| {
+            fonts.layout_job(highlight_job(
+                &row.text[piece.byte_start..piece.byte_end],
+                &filter,
+                &find,
+                f32::INFINITY,
+                row.row_height,
+            ))
+        })
     }
 
     fn scroll_row_to_top(&self, ui: &egui::Ui, row: usize) {
         let Some(layout) = &self.wrap else {
             return;
         };
-        if row + 1 >= layout.prefix.len() {
+        if row >= layout.count {
             return;
         }
-        let y = layout.prefix[row];
-        let height = (layout.prefix[row + 1] - y).max(layout.row_height);
+        let y = row_y(&layout.prefix, layout.count, layout.slot, row);
+        let height = row_slot_height(&layout.prefix, layout.slot, row).max(layout.row_height);
         let rect = egui::Rect::from_min_size(
             egui::pos2(ui.max_rect().left(), ui.max_rect().top() + y),
             egui::vec2(1.0, height),
@@ -1135,11 +1693,23 @@ impl LogApp {
 
     fn interact_selection(&mut self, ui: &mut egui::Ui) {
         let id = result_id();
-        let response = ui.interact(ui.max_rect(), id, egui::Sense::click_and_drag());
+        let response = ui
+            .interact(ui.max_rect(), id, egui::Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::Text);
         let pointer = response
             .interact_pointer_pos()
             .or_else(|| ui.input(|input| input.pointer.hover_pos()));
-        if response.clicked() {
+        if response.triple_clicked() {
+            response.request_focus();
+            if let Some(pos) = pointer.and_then(|screen| self.text_pos_at(ui, screen)) {
+                self.select_line(pos.row);
+            }
+        } else if response.double_clicked() {
+            response.request_focus();
+            if let Some(pos) = pointer.and_then(|screen| self.text_pos_at(ui, screen)) {
+                self.select_word(pos);
+            }
+        } else if response.clicked() {
             response.request_focus();
             if let Some(pos) = pointer.and_then(|screen| self.text_pos_at(ui, screen)) {
                 let shift = ui.input(|input| input.modifiers.shift);
@@ -1175,17 +1745,76 @@ impl LogApp {
     fn text_pos_at(&self, ui: &egui::Ui, screen: egui::Pos2) -> Option<TextPos> {
         let layout = self.wrap.as_ref()?;
         let count = self.row_count();
-        if count == 0 || layout.prefix.len() < 2 {
+        if count == 0 {
             return None;
         }
         let content_y = (screen.y - ui.max_rect().top()).max(0.0);
-        let row = row_at_y(&layout.prefix, content_y).min(count - 1);
-        let (galley, _, _, text_x) = self.row_galleys(ui, row);
-        let local = egui::vec2(screen.x - text_x, content_y - layout.prefix[row]);
+        let row = row_index_at(&layout.prefix, count, layout.slot, content_y).min(count - 1);
+        let local_y = content_y - row_y(&layout.prefix, count, layout.slot, row);
+        let take = ((local_y / layout.row_height).floor() as u32)
+            .saturating_add(2)
+            .clamp(1, 512);
+        let drawn = self.layout_row(ui, row, take);
+        let piece_index = piece_at_y(&drawn.pieces, local_y, layout.row_height);
+        let piece = drawn.pieces.get(piece_index)?;
+        let galley = self.layout_piece(ui, &drawn, piece_index);
+        let ppp = ui.pixels_per_point().max(1.0);
+        let origin_x = snap_px(snap_px(drawn.text_x, ppp) + piece.x, ppp);
+        let local = egui::vec2(screen.x - origin_x, layout.row_height * 0.5);
+        let cursor = piece.char_start + galley.cursor_from_pos(local).index;
         Some(TextPos {
             row,
-            cursor: galley.cursor_from_pos(local).index,
+            cursor: cursor.min(piece.char_end),
         })
+    }
+
+    fn select_word(&mut self, pos: TextPos) {
+        let Some(chars) = self.row_chars(pos.row) else {
+            return;
+        };
+        if chars.is_empty() {
+            self.place_selection(TextPos { row: pos.row, cursor: 0 }, false);
+            return;
+        }
+        let index = pos.cursor.min(chars.len() - 1);
+        let class = char_class(chars[index]);
+        let mut start = index;
+        let mut end = index + 1;
+        while start > 0 && char_class(chars[start - 1]) == class {
+            start -= 1;
+        }
+        while end < chars.len() && char_class(chars[end]) == class {
+            end += 1;
+        }
+        self.selection = Some(Selection {
+            anchor: TextPos {
+                row: pos.row,
+                cursor: start,
+            },
+            head: TextPos {
+                row: pos.row,
+                cursor: end,
+            },
+        });
+    }
+
+    fn select_line(&mut self, row: usize) {
+        self.selection = Some(Selection {
+            anchor: TextPos { row, cursor: 0 },
+            head: TextPos {
+                row,
+                cursor: self.line_chars(row),
+            },
+        });
+    }
+
+    fn row_chars(&self, row: usize) -> Option<Vec<char>> {
+        let doc = self.doc.as_ref()?;
+        let (line, _) = self.row_at(row)?;
+        if line as usize >= doc.line_count() {
+            return None;
+        }
+        Some(doc.line(line as usize).chars().collect())
     }
 
     fn place_selection(&mut self, pos: TextPos, shift: bool) {
@@ -1223,26 +1852,10 @@ impl LogApp {
         let Some((line, _)) = self.row_at(row) else {
             return 0;
         };
-        doc.line(line as usize).chars().count()
-    }
-
-    fn selection_on_row(&self, row: usize, char_len: usize) -> Option<(usize, usize)> {
-        let selection = self.selection?;
-        let (start, end) = ordered_span(selection.anchor, selection.head);
-        if row < start.row || row > end.row {
-            return None;
+        if (line as usize) >= doc.line_count() {
+            return 0;
         }
-        let from = if row == start.row {
-            start.cursor.min(char_len)
-        } else {
-            0
-        };
-        let to = if row == end.row {
-            end.cursor.min(char_len)
-        } else {
-            char_len
-        };
-        if from >= to { None } else { Some((from, to)) }
+        doc.line(line as usize).chars().count()
     }
 
     fn selection_text(&self) -> Option<String> {
@@ -1276,17 +1889,15 @@ impl LogApp {
         )
     }
 
-    /// 结果区获得焦点时，用剪贴板文字换掉当前文本。
-    fn paste_document(&mut self, text: String) {
-        self.load_id += 1;
-        self.filter_id += 1;
-        self.doc_id = self.load_id;
-        self.file_name = "剪贴板".to_owned();
-        self.doc = Some(Arc::new(Document::from_bytes(text.into_bytes())));
-        self.error.clear();
-        self.loading = false;
-        self.selection = None;
-        self.reset_source_tab();
+    fn insert_at_selection(&mut self, text: &str) {
+        let (start, end) = self
+            .selection
+            .map(|selection| ordered_span(selection.anchor, selection.head))
+            .unwrap_or((
+                TextPos { row: 0, cursor: 0 },
+                TextPos { row: 0, cursor: 0 },
+            ));
+        self.apply_edit(start, end, text);
     }
 
     fn handle_result_keys(&mut self, ctx: &egui::Context) {
@@ -1294,35 +1905,66 @@ impl LogApp {
         if !active {
             return;
         }
-        let mut select_all = false;
-        let mut copy = false;
-        let mut paste = None;
+        enum Cmd {
+            Type(String),
+            Backspace,
+            Delete,
+            Newline,
+            Move(egui::Key, bool),
+            SelectAll,
+            Copy,
+            Paste(String),
+        }
+        let mut commands = Vec::new();
         ctx.input(|input| {
             for event in &input.events {
                 match event {
-                    egui::Event::Copy => copy = true,
-                    egui::Event::Paste(text) => paste = Some(text.clone()),
+                    egui::Event::Text(text) => commands.push(Cmd::Type(text.clone())),
+                    egui::Event::Copy => commands.push(Cmd::Copy),
+                    egui::Event::Paste(text) => commands.push(Cmd::Paste(text.clone())),
                     egui::Event::Key {
                         key: egui::Key::A,
                         pressed: true,
                         modifiers,
                         repeat: false,
                         ..
-                    } if modifiers.command && !modifiers.shift => select_all = true,
+                    } if modifiers.command && !modifiers.shift => commands.push(Cmd::SelectAll),
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if !modifiers.command && !modifiers.alt => match key {
+                        egui::Key::Backspace => commands.push(Cmd::Backspace),
+                        egui::Key::Delete => commands.push(Cmd::Delete),
+                        egui::Key::Enter => commands.push(Cmd::Newline),
+                        egui::Key::ArrowLeft
+                        | egui::Key::ArrowRight
+                        | egui::Key::ArrowUp
+                        | egui::Key::ArrowDown
+                        | egui::Key::Home
+                        | egui::Key::End => commands.push(Cmd::Move(*key, modifiers.shift)),
+                        _ => {}
+                    },
                     _ => {}
                 }
             }
         });
-        if select_all {
-            self.select_all();
-        }
-        if copy {
-            if let Some(text) = self.selection_text() {
-                ctx.copy_text(text);
+        for command in commands {
+            match command {
+                Cmd::Type(text) => self.insert_at_selection(&text),
+                Cmd::Backspace => self.backspace(),
+                Cmd::Delete => self.delete_forward(),
+                Cmd::Newline => self.insert_at_selection("\n"),
+                Cmd::Move(key, extend) => self.arrow_caret(key, extend),
+                Cmd::SelectAll => self.select_all(),
+                Cmd::Copy => {
+                    if let Some(text) = self.selection_text() {
+                        ctx.copy_text(text);
+                    }
+                }
+                Cmd::Paste(text) => self.insert_at_selection(&text),
             }
-        }
-        if let Some(text) = paste {
-            self.paste_document(text);
         }
     }
 
@@ -1348,6 +1990,9 @@ impl eframe::App for LogApp {
         self.accept_drop(ctx);
         if ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::O)) {
             self.open_dialog();
+        }
+        if ctx.memory(|memory| memory.focused().is_none()) {
+            ctx.memory_mut(|memory| memory.request_focus(result_id()));
         }
         self.handle_result_keys(ctx);
         self.pump(ctx);
@@ -1383,37 +2028,59 @@ enum Mark {
     Find,
 }
 
+struct DrawnPiece {
+    byte_start: usize,
+    byte_end: usize,
+    char_start: usize,
+    char_end: usize,
+    x: f32,
+}
+
+struct DrawnRow {
+    pieces: Vec<DrawnPiece>,
+    number: Option<std::sync::Arc<egui::Galley>>,
+    indent: bool,
+    text_x: f32,
+    text: String,
+    filter: Vec<(usize, usize)>,
+    find: Vec<(usize, usize)>,
+    row_height: f32,
+    /// 这一行的折行都生成完了。被截断时不能拿片段数去改行高。
+    complete: bool,
+}
+
 fn highlight_job(
     text: &str,
     filter: &[(usize, usize)],
     find: &[(usize, usize)],
     max_width: f32,
+    line_height: f32,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap = egui::text::TextWrapping {
         max_width,
-        break_anywhere: true,
+        break_anywhere: false,
         overflow_character: None,
         ..Default::default()
     };
     let font = monospace_font();
-    let plain = egui::TextFormat {
+    let format = |color: egui::Color32, background: egui::Color32| egui::TextFormat {
         font_id: font.clone(),
-        color: egui::Color32::from_rgb(232, 237, 242),
+        color,
+        background,
+        line_height: Some(line_height),
+        expand_bg: 0.0,
         ..Default::default()
     };
-    let filter_hit = egui::TextFormat {
-        font_id: font.clone(),
-        color: egui::Color32::from_rgb(28, 28, 28),
-        background: egui::Color32::from_rgb(224, 161, 90),
-        ..Default::default()
-    };
-    let find_hit = egui::TextFormat {
-        font_id: font,
-        color: egui::Color32::from_rgb(12, 28, 40),
-        background: egui::Color32::from_rgb(86, 196, 214),
-        ..Default::default()
-    };
+    let plain = format(egui::Color32::from_rgb(232, 237, 242), egui::Color32::TRANSPARENT);
+    let filter_hit = format(
+        egui::Color32::from_rgb(28, 28, 28),
+        egui::Color32::from_rgb(224, 161, 90),
+    );
+    let find_hit = format(
+        egui::Color32::from_rgb(12, 28, 40),
+        egui::Color32::from_rgb(86, 196, 214),
+    );
     for (start, end, mark) in mark_spans(text.len(), filter, find) {
         let format = match mark {
             Mark::Plain => plain.clone(),
@@ -1548,6 +2215,41 @@ fn step_hit(
     None
 }
 
+fn row_y(prefix: &[f32], count: usize, slot: f32, row: usize) -> f32 {
+    let row = row.min(count);
+    if row < prefix.len() {
+        prefix[row]
+    } else {
+        let measured = prefix.len().saturating_sub(1);
+        prefix.get(measured).copied().unwrap_or(0.0) + (row - measured) as f32 * slot
+    }
+}
+
+fn row_slot_height(prefix: &[f32], slot: f32, row: usize) -> f32 {
+    if row + 1 < prefix.len() {
+        prefix[row + 1] - prefix[row]
+    } else {
+        slot
+    }
+}
+
+/// 已量过的行用前缀，后面的行按统一行高推算。
+fn row_index_at(prefix: &[f32], count: usize, slot: f32, y: f32) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let measured = prefix.len().saturating_sub(1);
+    let measured_bottom = prefix.last().copied().unwrap_or(0.0);
+    if prefix.len() >= 2 && y < measured_bottom {
+        return row_at_y(prefix, y).min(measured.saturating_sub(1));
+    }
+    if slot <= 0.0 {
+        return measured.min(count.saturating_sub(1));
+    }
+    let extra = ((y - measured_bottom).max(0.0) / slot).floor() as usize;
+    (measured + extra).min(count.saturating_sub(1))
+}
+
 fn row_at_y(prefix: &[f32], y: f32) -> usize {
     if prefix.len() < 2 {
         return 0;
@@ -1570,22 +2272,271 @@ fn trailing_blank_lines(visual_lines: u32, blanks: u32) -> u32 {
     if visual_lines > 1 { blanks } else { 0 }
 }
 
-/// 按字符宽度折行。一个字符即使比宽度更宽，也单独占一行。
+/// 优先在空格或汉字后面折行。一个词比行宽还长时，才从词中间断开。
+/// 折行后的续行缩进和原文行首空白对齐。
 fn visual_line_count(text: &str, max_width: f32, mut width_of: impl FnMut(char) -> f32) -> u32 {
+    for_each_wrap_piece(text, max_width, &mut width_of, 0, u32::MAX, |_, _, _, _, _| {}).0
+}
+
+fn for_each_wrap_piece(
+    text: &str,
+    max_width: f32,
+    width_of: &mut impl FnMut(char) -> f32,
+    skip: u32,
+    take: u32,
+    mut on_piece: impl FnMut(usize, usize, usize, usize, f32),
+) -> (u32, bool) {
     if text.is_empty() || max_width < 1.0 {
-        return 1;
-    }
-    let mut lines = 1u32;
-    let mut x = 0.0;
-    for ch in text.chars() {
-        let width = width_of(ch);
-        if x > 0.0 && x + width > max_width {
-            lines = lines.saturating_add(1);
-            x = 0.0;
+        if skip == 0 && take > 0 {
+            on_piece(0, text.len(), 0, text.chars().count(), 0.0);
         }
-        x += width;
+        return (1, true);
     }
-    lines
+    let min_width = 8.0_f32.min(max_width);
+    let mut indent = 0.0;
+    for ch in text.chars() {
+        if ch != ' ' && ch != '\t' {
+            break;
+        }
+        let next = indent + width_of(ch);
+        if next > max_width * 0.5 {
+            break;
+        }
+        indent = next;
+    }
+    indent = indent.min(max_width - min_width).max(0.0);
+    let cont_width = (max_width - indent).max(min_width);
+
+    let stop_at = skip.saturating_add(take);
+    let mut count = 0u32;
+    let mut line_byte = 0usize;
+    let mut line_char = 0usize;
+    let mut byte_i = 0usize;
+    let mut char_i = 0usize;
+    let mut line_width = 0.0;
+    let mut break_byte = None;
+    let mut break_char = None;
+    let mut seen_text = false;
+    let mut limit = max_width;
+    let mut x = 0.0;
+    while byte_i < text.len() {
+        let ch = text[byte_i..].chars().next().unwrap();
+        let width = width_of(ch).max(0.0);
+        let too_long = char_i > line_char && char_i - line_char >= 2_000;
+        if too_long || (line_width > 0.0 && line_width + width > limit) {
+            if let (Some(at_byte), Some(at_char)) = (break_byte, break_char) {
+                if at_byte > line_byte {
+                    let stop = emit_piece(
+                        &mut count,
+                        skip,
+                        stop_at,
+                        &mut on_piece,
+                        line_byte,
+                        at_byte,
+                        line_char,
+                        at_char,
+                        x,
+                    );
+                    if stop {
+                        return (count, false);
+                    }
+                    line_byte = at_byte;
+                    line_char = at_char;
+                    byte_i = at_byte;
+                    char_i = at_char;
+                    line_width = 0.0;
+                    break_byte = None;
+                    break_char = None;
+                    seen_text = false;
+                    x = indent;
+                    limit = cont_width;
+                    continue;
+                }
+            }
+            if emit_piece(
+                &mut count,
+                skip,
+                stop_at,
+                &mut on_piece,
+                line_byte,
+                byte_i,
+                line_char,
+                char_i,
+                x,
+            ) {
+                return (count, false);
+            }
+            line_byte = byte_i;
+            line_char = char_i;
+            line_width = 0.0;
+            break_byte = None;
+            break_char = None;
+            seen_text = false;
+            x = indent;
+            limit = cont_width;
+            continue;
+        }
+        line_width += width;
+        byte_i += ch.len_utf8();
+        char_i += 1;
+        if is_cjk(ch) {
+            break_byte = Some(byte_i);
+            break_char = Some(char_i);
+            seen_text = true;
+        } else if ch.is_whitespace() {
+            if seen_text {
+                break_byte = Some(byte_i);
+                break_char = Some(char_i);
+            }
+        } else {
+            seen_text = true;
+        }
+    }
+    let stopped = emit_piece(
+        &mut count,
+        skip,
+        stop_at,
+        &mut on_piece,
+        line_byte,
+        text.len(),
+        line_char,
+        char_i,
+        x,
+    );
+    (count.max(1), !stopped)
+}
+
+fn emit_piece(
+    count: &mut u32,
+    skip: u32,
+    stop_at: u32,
+    on_piece: &mut impl FnMut(usize, usize, usize, usize, f32),
+    b0: usize,
+    b1: usize,
+    c0: usize,
+    c1: usize,
+    x: f32,
+) -> bool {
+    if *count >= skip {
+        on_piece(b0, b1, c0, c1, x);
+    }
+    *count = count.saturating_add(1);
+    *count >= stop_at
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{4E00}'..='\u{9FFF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{AC00}'..='\u{D7AF}'
+    )
+}
+
+fn shifted_ranges(ranges: &[(usize, usize)], start: usize, end: usize) -> Vec<(usize, usize)> {
+    ranges
+        .iter()
+        .filter_map(|&(from, to)| {
+            let from = from.max(start);
+            let to = to.min(end);
+            (from < to).then_some((from - start, to - start))
+        })
+        .collect()
+}
+
+fn piece_at_cursor(pieces: &[DrawnPiece], cursor: usize) -> usize {
+    pieces
+        .iter()
+        .position(|piece| cursor < piece.char_end)
+        .unwrap_or(pieces.len().saturating_sub(1))
+}
+
+fn piece_at_y(pieces: &[DrawnPiece], local_y: f32, row_height: f32) -> usize {
+    if pieces.is_empty() || row_height <= 0.0 {
+        return 0;
+    }
+    ((local_y.max(0.0) / row_height).floor() as usize).min(pieces.len() - 1)
+}
+
+fn snap_px(value: f32, pixels_per_point: f32) -> f32 {
+    (value * pixels_per_point).round() / pixels_per_point
+}
+
+fn char_class(ch: char) -> u8 {
+    if ch.is_alphanumeric() || ch == '_' {
+        1
+    } else if ch.is_whitespace() {
+        2
+    } else {
+        3
+    }
+}
+
+fn paint_editor_selection(
+    painter: &egui::Painter,
+    pieces: &[DrawnPiece],
+    galleys: &[(usize, std::sync::Arc<egui::Galley>)],
+    text_x: f32,
+    top: f32,
+    row_height: f32,
+    pixels_per_point: f32,
+    row: usize,
+    selection: Selection,
+    right: f32,
+) {
+    let (start, end) = ordered_span(selection.anchor, selection.head);
+    if (start.row == end.row && start.cursor == end.cursor) || row < start.row || row > end.row {
+        return;
+    }
+    let line_from = if row == start.row { start.cursor } else { 0 };
+    let line_to = if row == end.row {
+        end.cursor
+    } else {
+        usize::MAX
+    };
+    let continues = row < end.row;
+    for (index, galley) in galleys {
+        let Some(piece) = pieces.get(*index) else {
+            continue;
+        };
+        let from = line_from.max(piece.char_start);
+        let to = line_to.min(piece.char_end);
+        if from >= to {
+            continue;
+        }
+        let origin_x = snap_px(text_x + piece.x, pixels_per_point);
+        let y = snap_px(top + *index as f32 * row_height, pixels_per_point);
+        let x0 = snap_px(
+            origin_x
+                + galley
+                    .pos_from_cursor(egui::text::CCursor::new(from - piece.char_start))
+                    .min
+                    .x,
+            pixels_per_point,
+        );
+        let open_right = to >= piece.char_end && (piece.char_end < line_to || continues);
+        let x1 = if open_right {
+            right
+        } else {
+            snap_px(
+                origin_x
+                    + galley
+                        .pos_from_cursor(egui::text::CCursor::new(to - piece.char_start))
+                        .min
+                        .x,
+                pixels_per_point,
+            )
+        };
+        if x1 <= x0 {
+            continue;
+        }
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(x0, y), egui::pos2(x1, y + row_height)),
+            0.0,
+            SELECTION_BG,
+        );
+    }
 }
 
 fn line_digits(line_count: usize) -> usize {
@@ -1595,6 +2546,75 @@ fn line_digits(line_count: usize) -> usize {
         (line_count.ilog10() as usize) + 1
     };
     width.max(5)
+}
+
+fn remap_rows(
+    rows: &mut Rows,
+    start_line: u32,
+    start_char: usize,
+    end_line: u32,
+    end_char: usize,
+    inserted_newlines: u32,
+) {
+    let Rows::Filtered(list) = rows else {
+        return;
+    };
+    let list = Arc::make_mut(list);
+    list.retain_mut(|row| {
+        match remap_line(
+            row.index,
+            start_line,
+            start_char,
+            end_line,
+            end_char,
+            inserted_newlines,
+        ) {
+            Some(index) => {
+                row.index = index;
+                true
+            }
+            None => false,
+        }
+    });
+}
+
+/// 原文增删行之后，过滤标签里保存的行号跟着移动。被删掉的行从结果里去掉。
+fn remap_line(
+    index: u32,
+    start_line: u32,
+    start_char: usize,
+    end_line: u32,
+    end_char: usize,
+    inserted_newlines: u32,
+) -> Option<u32> {
+    if end_line == start_line {
+        return Some(if index <= start_line {
+            index
+        } else {
+            index + inserted_newlines
+        });
+    }
+    let start_deleted = start_char == 0;
+    let end_merged = !start_deleted || end_char > 0;
+    let removed = |line: u32| -> bool {
+        if line == start_line {
+            return start_deleted;
+        }
+        if line == end_line {
+            return end_merged;
+        }
+        (start_line + 1..end_line).contains(&line)
+    };
+    if removed(index) {
+        return None;
+    }
+    let removed_before = (start_line..index).filter(|line| removed(*line)).count() as u32;
+    let added = if index > start_line {
+        inserted_newlines
+    } else {
+        0
+    };
+    Some(index - removed_before + added)
 }
 
 fn search_tab_title(pattern: &str, invert: bool) -> String {
@@ -1617,6 +2637,18 @@ fn short_text(text: &str, max_chars: usize) -> String {
 
 fn result_id() -> egui::Id {
     egui::Id::new("log_results")
+}
+
+fn pattern_edit_id() -> egui::Id {
+    egui::Id::new("pattern_edit")
+}
+
+fn exclude_edit_id() -> egui::Id {
+    egui::Id::new("exclude_edit")
+}
+
+fn find_edit_id() -> egui::Id {
+    egui::Id::new("find_edit")
 }
 
 fn ordered_span(anchor: TextPos, head: TextPos) -> (TextPos, TextPos) {
@@ -1678,7 +2710,9 @@ fn format_bytes(bytes: usize) -> String {
 
 fn load_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\simhei.ttf") {
+    let cjk = std::fs::read(r"C:\Windows\Fonts\msyh.ttc")
+        .or_else(|_| std::fs::read(r"C:\Windows\Fonts\simhei.ttf"));
+    if let Ok(bytes) = cjk {
         fonts.font_data.insert(
             "cjk".to_owned(),
             Arc::new(egui::FontData::from_owned(bytes)),
@@ -1711,13 +2745,24 @@ fn load_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::{
-        copy_lines, exclusion_regex, find_position, mark_spans, row_at_y, search_tab_title, short_text,
+        copy_lines, exclusion_regex, find_position, mark_spans, remap_line, row_at_y, row_index_at,
+        row_y, search_tab_title,
+        short_text,
         step_hit,
         trailing_blank_lines, visual_line_count,
         without_matches, Mark, Rows, TextPos,
     };
     use logfilter::{Document, Matcher, Row, SearchKind};
     use std::sync::Arc;
+
+    #[test]
+    fn editing_the_source_moves_filtered_line_numbers() {
+        assert_eq!(remap_line(0, 0, 2, 0, 2, 1), Some(0));
+        assert_eq!(remap_line(1, 0, 2, 0, 2, 1), Some(2));
+        assert_eq!(remap_line(1, 0, 2, 1, 0, 0), None);
+        assert_eq!(remap_line(2, 1, 0, 2, 0, 0), Some(1));
+        assert_eq!(remap_line(1, 1, 0, 2, 0, 0), None);
+    }
 
     #[test]
     fn search_tabs_keep_the_query_text_on_the_new_tab() {
@@ -1741,6 +2786,14 @@ mod tests {
         assert_eq!(visual_line_count("ab", 4.0, width), 1);
         assert_eq!(visual_line_count("abc", 4.0, width), 2);
         assert_eq!(visual_line_count("W", 1.0, |_| 8.0), 1);
+    }
+
+    #[test]
+    fn wraps_at_a_space_before_splitting_a_word() {
+        let width = |_| 1.0;
+        assert_eq!(visual_line_count("hello world", 11.0, width), 1);
+        assert_eq!(visual_line_count("a bb c", 3.0, width), 3);
+        assert_eq!(visual_line_count("你好", 1.5, |_| 1.0), 2);
     }
 
     #[test]
@@ -1844,5 +2897,19 @@ mod tests {
         assert_eq!(row_at_y(&prefix, 10.0), 1);
         assert_eq!(row_at_y(&prefix, 29.0), 1);
         assert_eq!(row_at_y(&prefix, 40.0), 2);
+    }
+
+    #[test]
+    fn unmeasured_rows_use_a_uniform_slot() {
+        let prefix = [0.0_f32];
+        assert_eq!(row_index_at(&prefix, 100, 10.0, 0.0), 0);
+        assert_eq!(row_index_at(&prefix, 100, 10.0, 25.0), 2);
+        assert_eq!(row_y(&prefix, 100, 10.0, 2), 20.0);
+        let prefix = [0.0, 10.0, 30.0];
+        assert_eq!(row_index_at(&prefix, 10, 10.0, 10.0), 1);
+        assert_eq!(row_index_at(&prefix, 10, 10.0, 29.0), 1);
+        assert_eq!(row_index_at(&prefix, 10, 10.0, 30.0), 2);
+        assert_eq!(row_index_at(&prefix, 10, 10.0, 45.0), 3);
+        assert_eq!(row_y(&prefix, 10, 10.0, 4), 50.0);
     }
 }
