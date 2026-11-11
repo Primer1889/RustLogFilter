@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "主窗口可以调用过滤命令",
+  "windows": ["main"],
+  "permissions": ["core:default", "core:event:default"]
+}

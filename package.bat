@@ -4,6 +4,7 @@ cd /d "%~dp0"
 
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 if exist "%TEMP%\as-only\as.exe" set "PATH=%TEMP%\as-only;%PATH%"
+set "PATH=%~dp0tools;%PATH%"
 
 where cargo >nul 2>&1
 if errorlevel 1 goto :no_cargo

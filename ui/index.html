@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>RustLogFilter</title>
+    <link rel="stylesheet" href="app.css" />
+  </head>
+  <body>
+    <header>
+      <button id="open" type="button">打开文件</button>
+      <label>查找 <input id="pattern" type="text" placeholder="回车过滤" spellcheck="false" /></label>
+      <label>去掉 <input id="exclude" type="text" placeholder="竖线分开多项" spellcheck="false" /></label>
+      <label>高亮 <input id="find" type="text" placeholder="回车跳到下一处" spellcheck="false" /></label>
+      <label class="check"><input id="regex" type="checkbox" />正则</label>
+      <label class="check"><input id="invert" type="checkbox" />排除命中行</label>
+      <label class="check"><input id="case" type="checkbox" />区分大小写</label>
+      <label class="check"><input id="numbers" type="checkbox" checked />行号</label>
+      <label>前文 <input id="before" type="number" min="0" max="10000" value="0" /></label>
+      <label>后文 <input id="after" type="number" min="0" max="10000" value="0" /></label>
+      <label class="check"><input id="indent" type="checkbox" />缩进上下文</label>
+    </header>
+    <nav id="tabs"></nav>
+    <p id="error" hidden></p>
+    <main id="stage">
+      <div id="empty">打开日志，或把文件拖进窗口。也可以按 Ctrl+V 贴上一页文字。</div>
+      <div id="scroller">
+        <div id="canvas"></div>
+      </div>
+    </main>
+    <footer id="status">未打开文件</footer>
+    <textarea id="ime" autocomplete="off" autocapitalize="off" spellcheck="false" aria-hidden="true"></textarea>
+    <script src="app.js"></script>
+  </body>
+</html>

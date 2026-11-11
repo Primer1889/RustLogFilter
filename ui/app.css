@@ -1,0 +1,230 @@
+:root {
+  color-scheme: dark;
+  --bg: #1e1e1e;
+  --panel: #252526;
+  --line: #2d2d2d;
+  --text: #d4d4d4;
+  --muted: #858585;
+  --accent: #3794ff;
+  --error: #f48771;
+  --filter: rgb(224, 161, 90);
+  --find: rgb(86, 196, 214);
+  --select: #264f78;
+  --ink: #1e1e1e;
+  --row: 22px;
+  font-family: Consolas, "Microsoft YaHei UI", sans-serif;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+}
+
+body {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    "header"
+    "tabs"
+    "stage"
+    "status";
+  height: 100vh;
+  overflow: hidden;
+}
+
+header, nav, footer {
+  background: var(--panel);
+  border-color: var(--line);
+  border-style: solid;
+}
+
+header {
+  grid-area: header;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+  padding: 8px 10px;
+  border-width: 0 0 1px;
+}
+
+label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+input[type="text"], input[type="number"] {
+  background: #3c3c3c;
+  color: var(--text);
+  border: 1px solid #3c3c3c;
+  border-radius: 2px;
+  padding: 3px 6px;
+  font: inherit;
+}
+
+input[type="text"] { width: 180px; }
+input[type="number"] { width: 72px; }
+input:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+
+button, .tab, .add {
+  font: inherit;
+  color: var(--text);
+  background: #333;
+  border: 1px solid #3c3c3c;
+  border-radius: 2px;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+
+button:hover, .tab:hover, .add:hover { background: #3a3d41; }
+
+.check { user-select: none; }
+
+nav {
+  grid-area: tabs;
+  display: flex;
+  gap: 4px;
+  align-items: stretch;
+  min-height: 32px;
+  padding: 4px 8px 0;
+  border-width: 0 0 1px;
+  overflow-x: auto;
+}
+
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 240px;
+  border-bottom: none;
+  border-radius: 4px 4px 0 0;
+  background: #2d2d2d;
+}
+
+.tab.active { background: var(--bg); color: white; }
+
+.tab span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tab .x, .add {
+  padding: 0 6px;
+  background: transparent;
+  border: none;
+  color: var(--muted);
+}
+
+.tab .x:hover { color: white; }
+
+#error {
+  grid-area: stage;
+  z-index: 2;
+  align-self: start;
+  margin: 0;
+  padding: 4px 10px;
+  color: var(--error);
+  background: #2a1d1d;
+}
+
+#stage {
+  grid-area: stage;
+  position: relative;
+  min-height: 0;
+}
+
+#empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+#scroller {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  display: none;
+}
+
+#scroller.open { display: block; }
+
+#canvas {
+  position: relative;
+  min-width: 100%;
+}
+
+.row {
+  position: absolute;
+  left: 0;
+  height: var(--row);
+  display: flex;
+  align-items: center;
+  white-space: pre;
+  line-height: var(--row);
+  font-size: 15px;
+}
+
+.num {
+  flex: none;
+  width: 6ch;
+  padding-right: 8px;
+  text-align: right;
+  color: #858585;
+}
+
+.row.indent .text { padding-left: 2em; }
+
+.text { min-width: max-content; }
+
+mark {
+  color: var(--ink);
+  border-radius: 1px;
+}
+
+mark.filter { background: var(--filter); }
+mark.find { background: var(--find); }
+mark.selected { background: var(--select); color: white; }
+mark.filter.selected, mark.find.selected { outline: 1px solid var(--select); }
+
+footer {
+  grid-area: status;
+  min-height: 26px;
+  padding: 4px 10px;
+  border-width: 1px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+#ime {
+  position: fixed;
+  width: 2px;
+  height: var(--row);
+  margin: 0;
+  padding: 0;
+  border: none;
+  outline: none;
+  resize: none;
+  overflow: hidden;
+  background: transparent;
+  color: transparent;
+  caret-color: transparent;
+  font: 15px Consolas, "Microsoft YaHei UI", sans-serif;
+  z-index: 5;
+}
+
+#ime.composing {
+  width: 12em;
+  color: var(--text);
+  background: #333;
+}

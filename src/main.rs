@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-mod gui;
+mod shell;
 
 use logfilter::{
     case_sensitive, filter_reader, parse_context_spec, resolve_context, FilterOptions, Matcher,
@@ -87,7 +87,7 @@ fn main() -> ExitCode {
     attach_parent_console();
     let cli = Cli::parse();
     if cli.pattern.is_none() {
-        if let Err(err) = gui::run() {
+        if let Err(err) = shell::run() {
             eprintln!("logfilter: {err}");
             return ExitCode::from(2);
         }

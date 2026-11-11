@@ -9,7 +9,13 @@ readme = "README.md"
 [dependencies]
 # 关掉默认的 color：Windows GNU 工具链里的 dlltool 还要再找汇编器，
 # 而 rustup 自带的链接器目录里没有 as.exe。
+arboard = "3.4"
 clap = { version = "4.5", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "derive"] }
-eframe = "0.32"
 regex = "1"
 rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
