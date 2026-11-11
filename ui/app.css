@@ -150,11 +150,15 @@ nav {
   pointer-events: none;
 }
 
+#empty[hidden] { display: none !important; }
+
 #scroller {
   position: absolute;
   inset: 0;
   overflow: auto;
   display: none;
+  background: var(--bg);
+  z-index: 1;
 }
 
 #scroller.open { display: block; }
@@ -204,6 +208,22 @@ footer {
   border-width: 1px 0 0;
   color: var(--muted);
   font-size: 12px;
+}
+
+#caret {
+  position: absolute;
+  width: 2px;
+  height: var(--row);
+  background: #d4d4d4;
+  pointer-events: none;
+  z-index: 2;
+  animation: caret-blink 1.05s steps(1) infinite;
+}
+
+#caret[hidden] { display: none !important; }
+
+@keyframes caret-blink {
+  50% { opacity: 0; }
 }
 
 #ime {

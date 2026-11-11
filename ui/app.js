@@ -19,6 +19,9 @@ const scroller = $("scroller");
 const canvas = $("canvas");
 const statusEl = $("status");
 const ime = $("ime");
+const caretEl = document.createElement("div");
+caretEl.id = "caret";
+caretEl.hidden = true;
 
 const measure = document.createElement("canvas").getContext("2d");
 measure.font = "15px Consolas, 'Microsoft YaHei UI', sans-serif";
@@ -213,6 +216,7 @@ function paint() {
   }
   state.maxWidth = Math.max(state.maxWidth, width);
   canvas.style.width = state.maxWidth + "px";
+  canvas.append(caretEl);
   placeIme();
   renderStatus();
 }
@@ -260,14 +264,28 @@ function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
 }
 
+function caretOrigin(line) {
+  const number = numbersBox.checked ? textWidth("0") * 6 + 8 : 0;
+  const indent = line && line.indent ? 30 : 0;
+  const prefix = line ? charsOf(line.text).slice(0, state.caret.ch).join("") : "";
+  return number + indent + textWidth(prefix);
+}
+
+function placeCaret() {
+  const visible = Boolean(activeId()) && state.shown > 0 && !hasSelection() && !state.composing && document.activeElement === ime;
+  caretEl.hidden = !visible;
+  if (!visible) return;
+  const line = state.lines.get(state.caret.row);
+  caretEl.style.left = caretOrigin(line) + "px";
+  caretEl.style.top = state.caret.row * ROW + "px";
+}
+
 function placeIme() {
+  placeCaret();
   if (!activeId() || document.activeElement !== ime) return;
   const rect = scroller.getBoundingClientRect();
   const line = state.lines.get(state.caret.row);
-  const prefix = line ? charsOf(line.text).slice(0, state.caret.ch).join("") : "";
-  const indent = line && line.indent ? 32 : 0;
-  const number = numbersBox.checked ? textWidth("00000 ") : 0;
-  ime.style.left = rect.left + number + indent + textWidth(prefix) - scroller.scrollLeft + "px";
+  ime.style.left = rect.left + caretOrigin(line) - scroller.scrollLeft + "px";
   ime.style.top = rect.top + state.caret.row * ROW - scroller.scrollTop + "px";
 }
 
@@ -277,14 +295,18 @@ function focusEditor() {
   placeIme();
 }
 
-async function openPath(path) {
-  const view = await invoke("open_path", { path });
+async function present(view) {
   resetViewPort();
   applyView(view);
-  await refreshLines();
   state.findTotal = 0;
+  state.findAt = null;
+  await refreshLines();
   recount();
   focusEditor();
+}
+
+async function openPath(path) {
+  await present(await invoke("open_path", { path }));
 }
 
 async function pickFile() {
@@ -716,6 +738,7 @@ window.addEventListener("mouseup", () => {
 ime.addEventListener("compositionstart", () => {
   state.composing = true;
   ime.classList.add("composing");
+  placeCaret();
 });
 ime.addEventListener("compositionend", (event) => {
   state.composing = false;
@@ -730,6 +753,8 @@ ime.addEventListener("input", () => {
   if (value) insertText(value).catch((err) => showError(String(err)));
 });
 ime.addEventListener("keydown", onEditorKey);
+ime.addEventListener("focus", placeCaret);
+ime.addEventListener("blur", placeCaret);
 
 window.addEventListener("keydown", (event) => {
   if (event.ctrlKey && !event.altKey && event.key.toLowerCase() === "o") {
@@ -744,9 +769,17 @@ window.addEventListener("keydown", (event) => {
   }
 });
 
+tauri().event.listen("opened", (event) => {
+  present(event.payload).catch((err) => showError(String(err)));
+});
+tauri().event.listen("open-failed", (event) => {
+  showError(String(event.payload || "无法打开文件"));
+});
 tauri().event.listen("tauri://drag-drop", (event) => {
-  const paths = event.payload && event.payload.paths;
-  if (paths && paths[0]) openPath(paths[0]).catch((err) => showError(String(err)));
+  const payload = event.payload || {};
+  const paths = payload.paths || payload;
+  const path = Array.isArray(paths) ? paths[0] : paths;
+  if (typeof path === "string" && path) openPath(path).catch((err) => showError(String(err)));
 });
 
 invoke("snapshot")

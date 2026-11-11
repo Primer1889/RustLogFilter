@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use logfilter::{filter_document, Document, FilterOptions, Matcher, Row, SearchKind};
 use serde::{Deserialize, Serialize};
+use tauri::{Emitter, Manager};
 
 const PAGE: usize = 80;
 const COPY_LIMIT: usize = 4 * 1024 * 1024;
@@ -53,7 +54,7 @@ impl Default for Session {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TabDto {
     id: u64,
@@ -62,7 +63,7 @@ struct TabDto {
     active: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct View {
     tabs: Vec<TabDto>,
@@ -143,7 +144,43 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             read_clipboard,
         ])
         .build(tauri::generate_context!())?
-        .run(|_app, _event| {});
+        .run(|app, event| {
+            if let tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }),
+                ..
+            } = event
+            {
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let state = Arc::clone(app.state::<Arc<Mutex<Session>>>().inner());
+                let app = app.clone();
+                let path = path.display().to_string();
+                tauri::async_runtime::spawn(async move {
+                    let opened = tauri::async_runtime::spawn_blocking(move || {
+                        let mut session = state.lock().expect("session");
+                        load_file(&mut session, path)?;
+                        Ok::<_, String>(session.view())
+                    })
+                    .await;
+                    let Some(window) = app.get_webview_window(&label) else {
+                        return;
+                    };
+                    match opened {
+                        Ok(Ok(view)) => {
+                            let _ = window.emit("opened", view);
+                        }
+                        Ok(Err(err)) => {
+                            let _ = window.emit("open-failed", err);
+                        }
+                        Err(err) => {
+                            let _ = window.emit("open-failed", err.to_string());
+                        }
+                    }
+                });
+            }
+        });
     Ok(())
 }
 
