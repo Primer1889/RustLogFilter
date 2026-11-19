@@ -144,6 +144,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             copy_selection,
             read_clipboard,
         ])
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_title(&format!("RustLogFilter {}", env!("CARGO_PKG_VERSION")));
+            }
+            Ok(())
+        })
         .build(tauri::generate_context!())?
         .run(|app, event| {
             if let tauri::RunEvent::WindowEvent {
