@@ -4,14 +4,13 @@ const PAGE = 80;
 const $ = (id) => document.getElementById(id);
 const pattern = $("pattern");
 const exclude = $("exclude");
+const excludeCount = $("exclude-count");
 const find = $("find");
 const findCount = $("find-count");
 const regexBox = $("regex");
 const invertBox = $("invert");
 const caseBox = $("case");
 const numbersBox = $("numbers");
-const beforeBox = $("before");
-const afterBox = $("after");
 const indentBox = $("indent");
 const tabsEl = $("tabs");
 const errorEl = $("error");
@@ -42,6 +41,7 @@ const state = {
   maxWidth: 0,
   composing: false,
   wrap: new Map(),
+  goalX: null,
 };
 
 let fetchGen = 0;
@@ -57,8 +57,14 @@ async function invoke(name, args) {
 }
 
 function showError(text) {
-  errorEl.hidden = !text;
-  errorEl.textContent = text || "";
+  const message = String(text || "");
+  if (!message || message.includes("标签不存在")) {
+    errorEl.hidden = true;
+    errorEl.textContent = "";
+    return;
+  }
+  errorEl.hidden = false;
+  errorEl.textContent = message;
 }
 
 function activeId() {
@@ -126,6 +132,8 @@ function renderTabs() {
 }
 
 function renderStatus() {
+  if (!exclude.value || !activeId()) excludeCount.textContent = "";
+  else excludeCount.textContent = "剩余 " + state.view.shown + " 行";
   if (!activeId()) {
     statusEl.textContent = "未打开文件";
     return;
@@ -167,25 +175,30 @@ function resetViewPort() {
   state.maxWidth = 0;
   state.findAt = null;
   state.findHit = null;
+  state.goalX = null;
   scroller.scrollTop = 0;
   scroller.scrollLeft = 0;
 }
 
 function lineHeight(index) {
-  return state.wrap.get(index) || ROW;
+  const height = state.wrap.get(index);
+  if (!height || height <= ROW + 1) return ROW;
+  return height + ROW * 2;
 }
 
 function rowTop(index) {
   let extra = 0;
   for (const [row, height] of state.wrap) {
-    if (row < index) extra += height - ROW;
+    if (row < index && height > ROW + 1) extra += height - ROW + ROW * 2;
   }
   return index * ROW + extra;
 }
 
 function contentHeight() {
   let extra = 0;
-  for (const height of state.wrap.values()) extra += height - ROW;
+  for (const height of state.wrap.values()) {
+    if (height > ROW + 1) extra += height - ROW + ROW * 2;
+  }
   return state.shown * ROW + extra;
 }
 
@@ -257,7 +270,7 @@ function paint() {
   for (const row of canvas.querySelectorAll(".row")) {
     const index = Number(row.dataset.index);
     const height = Math.max(ROW, row.offsetHeight);
-    const previous = lineHeight(index);
+    const previous = state.wrap.get(index) || ROW;
     if (Math.abs(height - previous) > 1) {
       if (height <= ROW + 1) state.wrap.delete(index);
       else state.wrap.set(index, height);
@@ -328,42 +341,84 @@ function textEl(row) {
   return canvas.querySelector(`.row[data-index="${row}"] .text`);
 }
 
-function charRect(el, ch) {
-  if (!el) return null;
-  const range = document.createRange();
+function locateChars(el, from, to) {
   const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
   let seen = 0;
-  let last = null;
+  let startNode = null;
+  let startOff = 0;
+  let endNode = null;
+  let endOff = 0;
   let node = walker.nextNode();
   while (node) {
     const content = node.textContent || "";
     if (content === " …") break;
     const parts = Array.from(content);
-    last = node;
-    if (seen + parts.length >= ch) {
-      const utf16 = parts.slice(0, ch - seen).join("").length;
-      range.setStart(node, Math.min(utf16, content.length));
-      range.collapse(true);
-      const rects = range.getClientRects();
-      return rects.length ? rects[0] : range.getBoundingClientRect();
+    const nodeEnd = seen + parts.length;
+    const utf16 = (count) => parts.slice(0, count).join("").length;
+    if (startNode == null && from < nodeEnd) {
+      startNode = node;
+      startOff = utf16(Math.max(0, from - seen));
     }
-    seen += parts.length;
+    if (endNode == null && to <= nodeEnd) {
+      endNode = node;
+      endOff = utf16(Math.max(0, to - seen));
+    }
+    seen = nodeEnd;
+    if (startNode && endNode) break;
     node = walker.nextNode();
   }
-  if (last) {
-    range.setStart(last, (last.textContent || "").length);
-    range.collapse(true);
-    const rects = range.getClientRects();
-    if (rects.length) return rects[0];
+  if (!startNode || !endNode) return null;
+  return { startNode, startOff, endNode, endOff };
+}
+
+function spanRect(el, from, to) {
+  if (!el || to <= from) return null;
+  const loc = locateChars(el, from, to);
+  if (!loc) return null;
+  const range = document.createRange();
+  range.setStart(loc.startNode, loc.startOff);
+  range.setEnd(loc.endNode, loc.endOff);
+  const rects = range.getClientRects();
+  return rects.length ? rects[rects.length - 1] : null;
+}
+
+function charRect(el, ch) {
+  if (!el) return null;
+  if (ch > 0) {
+    const prev = spanRect(el, ch - 1, ch);
+    if (prev) return prev;
   }
-  return el.getBoundingClientRect();
+  const first = spanRect(el, ch, ch + 1);
+  return first || el.getBoundingClientRect();
 }
 
 function caretClientRect() {
-  const rect = charRect(textEl(state.caret.row), state.caret.ch);
-  if (rect && (rect.height || rect.width || rect.top)) return rect;
-  const rowEl = canvas.querySelector(`.row[data-index="${state.caret.row}"]`);
-  return rowEl ? rowEl.getBoundingClientRect() : null;
+  const el = textEl(state.caret.row);
+  const rowEl = el ? el.closest(".row") : canvas.querySelector(`.row[data-index="${state.caret.row}"]`);
+  const textBox = el ? el.getBoundingClientRect() : null;
+  const rowBox = rowEl ? rowEl.getBoundingClientRect() : null;
+  const originLeft = textBox ? textBox.left : rowBox ? rowBox.left : 0;
+  const originTop = rowBox ? rowBox.top : 0;
+  const ch = state.caret.ch;
+  let left = originLeft;
+  let top = originTop;
+  let height = ROW;
+  if (el && ch > 0) {
+    const prev = spanRect(el, ch - 1, ch);
+    if (prev && prev.height >= 1) {
+      left = Math.max(originLeft, prev.right - 1);
+      top = prev.top;
+      height = prev.height;
+    }
+  } else if (el) {
+    const first = spanRect(el, 0, 1);
+    if (first && first.height >= 1) {
+      left = Math.max(originLeft, first.left);
+      top = first.top;
+      height = first.height;
+    }
+  }
+  return { left, top, bottom: top + height, height, width: 0, right: left };
 }
 
 function placeCaret() {
@@ -372,11 +427,6 @@ function placeCaret() {
   if (!visible) return;
   const rect = caretClientRect();
   const host = canvas.getBoundingClientRect();
-  if (!rect) {
-    caretEl.style.left = "0px";
-    caretEl.style.top = rowTop(state.caret.row) + "px";
-    return;
-  }
   caretEl.style.left = rect.left - host.left + "px";
   caretEl.style.top = rect.top - host.top + "px";
 }
@@ -448,12 +498,6 @@ async function activate(id) {
   focusEditor();
 }
 
-function contextCount(input) {
-  const value = Math.round(Number(input.value));
-  if (!Number.isFinite(value)) return 0;
-  return clamp(value, 0, 10000);
-}
-
 async function submitSearch() {
   if (!activeId() || !pattern.value) return;
   const view = await invoke("search", {
@@ -462,8 +506,8 @@ async function submitSearch() {
       regex: regexBox.checked,
       invert: invertBox.checked,
       caseSensitive: caseBox.checked,
-      before: contextCount(beforeBox),
-      after: contextCount(afterBox),
+      before: 0,
+      after: 0,
       indent: indentBox.checked,
       exclude: exclude.value,
     },
@@ -637,6 +681,8 @@ async function editRange(start, end, insert) {
   await refreshLines();
   reveal(state.caret.row);
   focusEditor();
+  const point = caretClientRect();
+  if (point) state.goalX = point.left;
 }
 
 async function insertText(text) {
@@ -670,15 +716,29 @@ function lineLength(row) {
   return line ? charsOf(line.text).length : 0;
 }
 
-function moveCaret(row, ch, extend) {
+function moveCaret(row, ch, extend, keepColumn) {
   row = clamp(row, 0, Math.max(0, state.shown - 1));
   ch = Math.max(0, ch);
   if (extend && !state.anchor) state.anchor = { ...state.caret };
   if (!extend) state.anchor = null;
-  state.caret = { row, ch: Math.min(ch, Math.max(lineLength(row), ch)) };
-  if (!state.lines.has(row)) state.caret.ch = ch;
+  if (state.lines.has(row)) ch = Math.min(ch, lineLength(row));
+  state.caret = { row, ch };
   reveal(row);
   paint();
+  if (keepColumn && state.goalX != null) {
+    const el = textEl(state.caret.row);
+    const point = caretClientRect();
+    if (el && point) {
+      const next = chNear(el, state.goalX, point.top + point.height / 2, lineLength(state.caret.row));
+      if (next !== state.caret.ch) {
+        state.caret.ch = next;
+        paint();
+      }
+    }
+  } else {
+    const point = caretClientRect();
+    if (point) state.goalX = point.left;
+  }
 }
 
 function reveal(row) {
@@ -729,35 +789,63 @@ function charOffsetAtPoint(el, x, y) {
   return Array.from(probe.toString()).length;
 }
 
+function chNear(el, x, y, len) {
+  if (!el || len <= 0) return 0;
+  const box = el.getBoundingClientRect();
+  if (x < box.left) return 0;
+  let guess = charOffsetAtPoint(el, x, y);
+  if (guess == null) guess = len;
+  guess = clamp(guess, 0, len);
+  let best = guess;
+  let bestD = Infinity;
+  for (let ch = Math.max(0, guess - 3); ch <= Math.min(len, guess + 3); ch++) {
+    const prev = ch > 0 ? spanRect(el, ch - 1, ch) : null;
+    const first = ch === 0 ? spanRect(el, 0, 1) : null;
+    const left = prev ? prev.right : first ? first.left : box.left;
+    const top = prev ? prev.top : first ? first.top : box.top;
+    const height = prev ? prev.height : first ? first.height : ROW;
+    const dx = left - x;
+    const dy = top + height / 2 - y;
+    const dist = dx * dx + dy * dy;
+    if (dist < bestD) {
+      bestD = dist;
+      best = ch;
+    }
+  }
+  return best;
+}
+
 function chFromEvent(event, row) {
   const line = state.lines.get(row);
   if (!line) return 0;
-  const host = document.elementFromPoint(event.clientX, event.clientY);
-  const rowEl = host && host.closest ? host.closest(".row") : null;
-  const el = rowEl && Number(rowEl.dataset.index) === row ? rowEl.querySelector(".text") : textEl(row);
-  const at = charOffsetAtPoint(el, event.clientX, event.clientY);
-  if (at == null) return 0;
-  return Math.min(at, charsOf(line.text).length);
+  const el = textEl(row);
+  if (!el) return 0;
+  return chNear(el, event.clientX, event.clientY, charsOf(line.text).length);
+}
+
+function rowAtPoint(x, y) {
+  const stack = document.elementsFromPoint ? document.elementsFromPoint(x, y) : [document.elementFromPoint(x, y)];
+  for (const node of stack) {
+    if (!node || node.id === "ime" || node.id === "caret") continue;
+    const rowEl = node.closest ? node.closest(".row") : null;
+    if (rowEl) return rowEl;
+  }
+  return null;
 }
 
 function visualStep(down) {
   const box = caretClientRect();
   if (!box) return null;
-  const textBox = textEl(state.caret.row)?.getBoundingClientRect();
-  const y = down ? box.top + ROW + 1 : box.top - 1;
-  const right = textBox ? textBox.right - 2 : scroller.getBoundingClientRect().right - 4;
-  const left = textBox ? textBox.left + 2 : box.left + 1;
-  const x = Math.min(Math.max(box.left, left), right);
-  const hit = document.elementFromPoint(x, y);
-  const rowEl = hit && hit.closest ? hit.closest(".row") : null;
+  if (state.goalX == null) state.goalX = box.left;
+  const x = state.goalX;
+  const y = down ? box.top + ROW + 2 : box.top - ROW + 2;
+  const rowEl = rowAtPoint(x, y);
   if (!rowEl || rowEl.dataset.index == null) return null;
   const row = Number(rowEl.dataset.index);
   const el = rowEl.querySelector(".text");
-  const ch = charOffsetAtPoint(el, x, y);
-  if (ch != null) return { row, ch };
-  const len = lineLength(row);
-  const edge = el ? el.getBoundingClientRect().right : 0;
-  return { row, ch: x >= edge ? len : 0 };
+  const ch = chNear(el, x, y, lineLength(row));
+  if (row === state.caret.row && ch === state.caret.ch) return null;
+  return { row, ch };
 }
 
 function visualEdge(toEnd) {
@@ -849,6 +937,7 @@ function onEditorKey(event) {
     event.preventDefault();
     let row = state.caret.row;
     let ch = state.caret.ch;
+    let keepColumn = false;
     if (key === "ArrowLeft") {
       if (event.ctrlKey) ch = wordAt(row, Math.max(0, ch - 1))[0];
       else if (ch === 0 && row > 0) {
@@ -862,11 +951,17 @@ function onEditorKey(event) {
         ch = 0;
       } else ch += 1;
     } else if (key === "ArrowUp" || key === "ArrowDown") {
-      const next = event.ctrlKey ? null : visualStep(key === "ArrowDown");
+      const down = key === "ArrowDown";
+      keepColumn = true;
+      const next = event.ctrlKey ? null : visualStep(down);
       if (next) {
         row = next.row;
         ch = next.ch;
-      } else row += key === "ArrowDown" ? 1 : -1;
+      } else if ((down && row + 1 < state.shown) || (!down && row > 0)) {
+        row += down ? 1 : -1;
+        const el = textEl(row);
+        if (el && state.goalX != null) ch = chNear(el, state.goalX, el.getBoundingClientRect().top + ROW / 2, lineLength(row));
+      }
     } else if (key === "Home") {
       if (event.ctrlKey) {
         row = 0;
@@ -878,28 +973,8 @@ function onEditorKey(event) {
         ch = 1000000000;
       } else ch = visualEdge(true);
     }
-    moveCaret(row, ch, extend);
+    moveCaret(row, ch, extend, keepColumn);
   }
-}
-
-function scrub(input) {
-  input.addEventListener("pointerdown", (event) => {
-    if (event.button !== 0) return;
-    const origin = event.clientX;
-    const base = contextCount(input);
-    let moved = false;
-    const move = (ev) => {
-      if (!moved && Math.abs(ev.clientX - origin) < 6) return;
-      moved = true;
-      input.value = String(clamp(base + Math.round((ev.clientX - origin) / 8), 0, 10000));
-    };
-    const up = () => {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
-    };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
-  });
 }
 
 $("open").addEventListener("click", () => pickFile().catch((err) => showError(String(err))));
@@ -915,7 +990,11 @@ find.addEventListener("keydown", (event) => {
     jump(!event.shiftKey).catch((err) => showError(String(err)));
   }
 });
-exclude.addEventListener("input", scheduleExclude);
+exclude.addEventListener("input", () => {
+  if (exclude.value) excludeCount.textContent = "…";
+  else excludeCount.textContent = "";
+  scheduleExclude();
+});
 find.addEventListener("input", () => {
   state.findAt = null;
   state.findHit = null;
@@ -941,8 +1020,6 @@ window.addEventListener("resize", () => {
   paint();
   refreshLines().catch((err) => showError(String(err)));
 });
-scrub(beforeBox);
-scrub(afterBox);
 
 scroller.addEventListener("scroll", () => {
   refreshLines().catch((err) => showError(String(err)));
@@ -1027,13 +1104,6 @@ tauri().event.listen("opened", (event) => {
 tauri().event.listen("open-failed", (event) => {
   showError(String(event.payload || "无法打开文件"));
 });
-tauri().event.listen("tauri://drag-drop", (event) => {
-  const payload = event.payload || {};
-  const paths = payload.paths || payload;
-  const path = Array.isArray(paths) ? paths[0] : paths;
-  if (typeof path === "string" && path) openPath(path).catch((err) => showError(String(err)));
-});
-
 invoke("snapshot")
   .then(async (view) => {
     applyView(view);

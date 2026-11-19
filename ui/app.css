@@ -69,12 +69,13 @@ input[type="text"], input[type="number"] {
   font: inherit;
 }
 
-#find-count {
+#find-count, #exclude-count {
   min-width: 4.5em;
-  color: var(--find);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
+#find-count { color: var(--find); }
+#exclude-count { color: var(--muted); }
 input[type="text"] { width: 180px; }
 input[type="number"] { width: 72px; }
 input:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
@@ -182,6 +183,9 @@ nav {
   min-height: var(--row);
   display: flex;
   align-items: flex-start;
+  box-sizing: border-box;
+  padding-left: 12px;
+  padding-right: 16px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   line-height: var(--row);
@@ -201,6 +205,7 @@ nav {
 .text {
   flex: 1;
   min-width: 0;
+  min-height: var(--row);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -255,6 +260,7 @@ footer {
   background: transparent;
   color: transparent;
   caret-color: transparent;
+  pointer-events: none;
   font: 15px Consolas, "Microsoft YaHei UI", sans-serif;
   z-index: 5;
 }
