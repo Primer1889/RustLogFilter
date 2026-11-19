@@ -69,6 +69,12 @@ input[type="text"], input[type="number"] {
   font: inherit;
 }
 
+#find-count {
+  min-width: 4.5em;
+  color: var(--find);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
 input[type="text"] { width: 180px; }
 input[type="number"] { width: 72px; }
 input:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
@@ -155,7 +161,8 @@ nav {
 #scroller {
   position: absolute;
   inset: 0;
-  overflow: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
   display: none;
   background: var(--bg);
   z-index: 1;
@@ -165,16 +172,18 @@ nav {
 
 #canvas {
   position: relative;
-  min-width: 100%;
+  width: 100%;
 }
 
 .row {
   position: absolute;
   left: 0;
-  height: var(--row);
+  right: 0;
+  min-height: var(--row);
   display: flex;
-  align-items: center;
-  white-space: pre;
+  align-items: flex-start;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   line-height: var(--row);
   font-size: 15px;
 }
@@ -189,15 +198,22 @@ nav {
 
 .row.indent .text { padding-left: 2em; }
 
-.text { min-width: max-content; }
+.text {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 
 mark {
   color: var(--ink);
   border-radius: 1px;
 }
 
-mark.filter { background: var(--filter); }
-mark.find { background: var(--find); }
+mark.find.current {
+  outline: 2px solid white;
+  outline-offset: -1px;
+}
 mark.selected { background: var(--select); color: white; }
 mark.filter.selected, mark.find.selected { outline: 1px solid var(--select); }
 

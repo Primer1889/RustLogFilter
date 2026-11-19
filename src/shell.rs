@@ -107,6 +107,7 @@ struct Caret {
 struct Hit {
     row: usize,
     ch: usize,
+    end: usize,
     index: u64,
     total: u64,
 }
@@ -465,8 +466,10 @@ async fn find_jump(
     id: u64,
     find: String,
     case_sensitive: bool,
-    from_row: Option<usize>,
+    from_row: usize,
+    from_ch: usize,
     forward: bool,
+    inclusive: bool,
 ) -> Result<Option<Hit>, String> {
     let state = Arc::clone(&state);
     off_thread(move || {
@@ -477,36 +480,7 @@ async fn find_jump(
         return Ok(None);
     };
     let count = tab.row_count(&doc);
-    if count == 0 {
-        return Ok(None);
-    }
-    let start = match (forward, from_row) {
-        (true, Some(row)) => row.saturating_add(1),
-        (false, Some(row)) => row.wrapping_add(count.saturating_sub(1)),
-        (_, None) => 0,
-    };
-    let mut hit_row = None;
-    for step in 0..count {
-        let index = if forward {
-            (start + step) % count
-        } else {
-            (start + count - step) % count
-        };
-        if let Some((line, _)) = tab.row_at(index) {
-            if (line as usize) < doc.line_count()
-                && matcher.hit_count(doc.line(line as usize).as_ref()) > 0
-            {
-                hit_row = Some(index);
-                break;
-            }
-        }
-    }
-    let Some(row) = hit_row else {
-        return Ok(None);
-    };
-    let mut total = 0u64;
-    let mut index_on_row = 0u64;
-    let mut ch = 0usize;
+    let mut hits = Vec::new();
     for cursor in 0..count {
         let Some((line, _)) = tab.row_at(cursor) else {
             continue;
@@ -515,21 +489,19 @@ async fn find_jump(
             continue;
         }
         let text = doc.line(line as usize);
-        let hits = matcher.hit_ranges(text.as_ref());
-        if cursor == row {
-            index_on_row = total + 1;
-            ch = hits
-                .first()
-                .map(|(start, _)| text[..*start].chars().count())
-                .unwrap_or(0);
+        for range in char_ranges(text.as_ref(), &matcher.hit_ranges(text.as_ref())) {
+            hits.push((cursor, range[0], range[1]));
         }
-        total = total.saturating_add(hits.len() as u64);
     }
+    let Some(found) = pick_occurrence(&hits, from_row, from_ch, forward, inclusive) else {
+        return Ok(None);
+    };
     Ok(Some(Hit {
-        row,
-        ch,
-        index: index_on_row,
-        total,
+        row: found.row,
+        ch: found.start,
+        end: found.end,
+        index: found.index,
+        total: found.total,
     }))
     })
     .await?
@@ -704,13 +676,18 @@ impl Session {
 
     fn open_document(&mut self, doc: Document, name: String) {
         self.file_doc = Some(Arc::new(doc));
+        let title = if name.is_empty() {
+            "原文".to_owned()
+        } else {
+            name.clone()
+        };
         self.file_name = name;
         let matched = self.file_doc.as_ref().map(|doc| doc.line_count() as u64).unwrap_or(0);
         self.tabs.clear();
         let id = self.alloc_id();
         self.tabs.push(Tab {
             id,
-            title: "原文".to_owned(),
+            title,
             origin: true,
             source: Source::File,
             base: RowList::All,
@@ -948,6 +925,62 @@ fn without_matches(doc: &Document, rows: &RowList, matcher: &Matcher) -> Vec<Row
     }
 }
 
+struct Found {
+    row: usize,
+    start: usize,
+    end: usize,
+    index: u64,
+    total: u64,
+}
+
+/// 在已按阅读顺序排好的命中里取下一处或上一处。到头后从另一头继续。
+fn pick_occurrence(
+    hits: &[(usize, usize, usize)],
+    from_row: usize,
+    from_ch: usize,
+    forward: bool,
+    inclusive: bool,
+) -> Option<Found> {
+    let total = hits.len() as u64;
+    if total == 0 {
+        return None;
+    }
+    let mut picked = None;
+    for (offset, &(row, start, end)) in hits.iter().enumerate() {
+        let index = offset as u64 + 1;
+        let after = row > from_row || (row == from_row && if inclusive { end > from_ch } else { start > from_ch });
+        let before = row < from_row || (row == from_row && if inclusive { start <= from_ch } else { start < from_ch });
+        let take = if forward { after } else { before };
+        if !take {
+            continue;
+        }
+        picked = Some(Found {
+            row,
+            start,
+            end,
+            index,
+            total,
+        });
+        if forward {
+            break;
+        }
+    }
+    picked.or_else(|| {
+        let (offset, &(row, start, end)) = if forward {
+            hits.first().map(|hit| (0usize, hit))?
+        } else {
+            hits.last().map(|hit| (hits.len() - 1, hit))?
+        };
+        Some(Found {
+            row,
+            start,
+            end,
+            index: offset as u64 + 1,
+            total,
+        })
+    })
+}
+
 fn find_matcher(find: &str, case_sensitive: bool) -> Option<Matcher> {
     if find.is_empty() {
         None
@@ -984,7 +1017,20 @@ fn clip_line(text: &str) -> (String, bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::remap_line;
+    use super::{pick_occurrence, remap_line};
+
+    #[test]
+    fn find_walks_each_match_and_wraps() {
+        let hits = [(0, 1, 3), (0, 5, 7), (2, 0, 2)];
+        let next = pick_occurrence(&hits, 0, 1, true, false).unwrap();
+        assert_eq!((next.row, next.start, next.index, next.total), (0, 5, 2, 3));
+        let wrapped = pick_occurrence(&hits, 2, 0, true, false).unwrap();
+        assert_eq!((wrapped.row, wrapped.start, wrapped.index), (0, 1, 1));
+        let previous = pick_occurrence(&hits, 0, 1, false, false).unwrap();
+        assert_eq!((previous.row, previous.start, previous.index), (2, 0, 3));
+        let here = pick_occurrence(&hits, 0, 2, true, true).unwrap();
+        assert_eq!((here.row, here.start, here.index), (0, 1, 1));
+    }
 
     #[test]
     fn editing_the_source_moves_filtered_line_numbers() {
