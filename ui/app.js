@@ -500,6 +500,7 @@ async function activate(id) {
 
 async function submitSearch() {
   if (!activeId() || !pattern.value) return;
+  rememberHistory("pattern", pattern.value);
   const view = await invoke("search", {
     input: {
       pattern: pattern.value,
@@ -522,6 +523,7 @@ async function submitSearch() {
 async function applyExclude() {
   const id = activeId();
   if (!id) return;
+  rememberHistory("exclude", exclude.value);
   const view = await invoke("exclude", {
     id,
     text: exclude.value,
@@ -590,6 +592,7 @@ async function jump(forward) {
     renderStatus();
     return;
   }
+  rememberHistory("find", find.value);
   const continuing = state.findHit && state.caret.row === state.findHit.row && state.caret.ch === state.findHit.ch;
   const fromRow = continuing ? state.findHit.row : state.caret.row;
   const fromCh = continuing ? state.findHit.ch : state.caret.ch;
@@ -977,7 +980,76 @@ function onEditorKey(event) {
   }
 }
 
-$("open").addEventListener("click", () => pickFile().catch((err) => showError(String(err))));
+const HISTORY_LIMIT = 20;
+const HISTORY_KEY = "logfilter.history.v1";
+
+function readHistory() {
+  try {
+    const data = JSON.parse(localStorage.getItem(HISTORY_KEY) || "{}");
+    const list = (kind) => Array.isArray(data[kind]) ? data[kind].filter((item) => typeof item === "string" && item.trim()).slice(0, HISTORY_LIMIT) : [];
+    return { pattern: list("pattern"), exclude: list("exclude"), find: list("find") };
+  } catch {
+    return { pattern: [], exclude: [], find: [] };
+  }
+}
+
+function rememberHistory(kind, text) {
+  const value = String(text || "").trim();
+  if (!value) return;
+  const store = readHistory();
+  store[kind] = [value, ...store[kind].filter((item) => item !== value)].slice(0, HISTORY_LIMIT);
+  localStorage.setItem(HISTORY_KEY, JSON.stringify(store));
+}
+
+function attachHistory(input, kind, apply) {
+  const host = input.parentElement;
+  const menu = document.createElement("div");
+  menu.className = "history-menu";
+  menu.hidden = true;
+  host.append(menu);
+  const render = () => {
+    menu.replaceChildren();
+    for (const item of readHistory()[kind]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "history-item";
+      button.textContent = item;
+      button.title = item;
+      button.addEventListener("mousedown", (event) => {
+        event.preventDefault();
+        input.value = item;
+        menu.hidden = true;
+        apply();
+      });
+      menu.append(button);
+    }
+  };
+  input.addEventListener("focus", () => {
+    render();
+    menu.hidden = menu.childElementCount === 0;
+  });
+  input.addEventListener("blur", () => {
+    menu.hidden = true;
+  });
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") menu.hidden = true;
+  });
+}
+
+attachHistory(pattern, "pattern", () => {
+  submitSearch().catch((err) => showError(String(err)));
+});
+attachHistory(exclude, "exclude", () => {
+  if (exclude.value) excludeCount.textContent = "…";
+  else excludeCount.textContent = "";
+  scheduleExclude();
+});
+attachHistory(find, "find", () => {
+  state.findAt = null;
+  state.findHit = null;
+  jump(true).catch((err) => showError(String(err)));
+});
+
 pattern.addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
     event.preventDefault();

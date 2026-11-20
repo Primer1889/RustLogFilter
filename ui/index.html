@@ -8,10 +8,9 @@
   </head>
   <body>
     <header>
-      <button id="open" type="button">打开文件</button>
-      <label>查找 <input id="pattern" type="text" placeholder="回车过滤" spellcheck="false" /></label>
-      <label>排除 <input id="exclude" type="text" placeholder="竖线分开多项" spellcheck="false" /> <span id="exclude-count"></span></label>
-      <label>高亮 <input id="find" type="text" placeholder="Ctrl+F，回车下一条" spellcheck="false" /> <span id="find-count"></span></label>
+      <label>查找 <span class="history"><input id="pattern" type="text" placeholder="回车过滤" spellcheck="false" /></span></label>
+      <label>排除 <span class="history"><input id="exclude" type="text" placeholder="竖线分开多项" spellcheck="false" /></span> <span id="exclude-count"></span></label>
+      <label>高亮 <span class="history"><input id="find" type="text" placeholder="Ctrl+F，回车下一条" spellcheck="false" /></span> <span id="find-count"></span></label>
       <label class="check"><input id="regex" type="checkbox" />正则</label>
       <label class="check"><input id="invert" type="checkbox" />排除命中行</label>
       <label class="check"><input id="case" type="checkbox" />区分大小写</label>
@@ -21,7 +20,7 @@
     <nav id="tabs"></nav>
     <p id="error" hidden></p>
     <main id="stage">
-      <div id="empty">打开日志，或把文件拖进窗口。也可以按 Ctrl+V 贴上一页文字。</div>
+      <div id="empty">把日志拖进窗口，或按 Ctrl+O。也可以按 Ctrl+V 贴上一页文字。</div>
       <div id="scroller">
         <div id="canvas"></div>
       </div>

@@ -8,7 +8,7 @@
   --accent: #3794ff;
   --error: #f48771;
   --filter: rgb(224, 161, 90);
-  --find: rgb(86, 196, 214);
+  --find: rgb(232, 121, 249);
   --select: #264f78;
   --ink: #1e1e1e;
   --row: 22px;
@@ -74,6 +74,40 @@ input[type="text"], input[type="number"] {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
+.history {
+  position: relative;
+  display: inline-flex;
+}
+
+.history-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 20;
+  width: max(100%, 180px);
+  max-height: 240px;
+  overflow: auto;
+  background: #2d2d2d;
+  border: 1px solid #3c3c3c;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.history-menu[hidden] { display: none !important; }
+
+.history-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 4px 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.history-item:hover { background: #094771; }
 #find-count { color: var(--find); }
 #exclude-count { color: var(--muted); }
 input[type="text"] { width: 180px; }
@@ -215,7 +249,10 @@ mark {
   border-radius: 1px;
 }
 
+mark.filter { background: var(--filter); }
+mark.find { background: var(--find); }
 mark.find.current {
+  background: var(--find);
   outline: 2px solid white;
   outline-offset: -1px;
 }
