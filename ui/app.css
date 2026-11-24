@@ -73,6 +73,10 @@ header {
   min-width: 0;
 }
 
+.exclude-row button {
+  flex: none;
+}
+
 label {
   display: inline-flex;
   align-items: center;

@@ -523,7 +523,6 @@ async function submitSearch() {
 async function applyExclude() {
   const id = activeId();
   if (!id) return;
-  rememberHistory("exclude", exclude.value);
   const view = await invoke("exclude", {
     id,
     text: exclude.value,
@@ -980,13 +979,16 @@ function onEditorKey(event) {
   }
 }
 
-const HISTORY_LIMIT = 20;
+const HISTORY_LIMIT = { pattern: 20, exclude: 50, find: 20 };
 const HISTORY_KEY = "logfilter.history.v1";
 
 function readHistory() {
   try {
     const data = JSON.parse(localStorage.getItem(HISTORY_KEY) || "{}");
-    const list = (kind) => Array.isArray(data[kind]) ? data[kind].filter((item) => typeof item === "string" && item.trim()).slice(0, HISTORY_LIMIT) : [];
+    const list = (kind) => {
+      const items = Array.isArray(data[kind]) ? data[kind] : [];
+      return items.filter((item) => typeof item === "string" && item.trim()).slice(0, HISTORY_LIMIT[kind]);
+    };
     return { pattern: list("pattern"), exclude: list("exclude"), find: list("find") };
   } catch {
     return { pattern: [], exclude: [], find: [] };
@@ -995,10 +997,11 @@ function readHistory() {
 
 function rememberHistory(kind, text) {
   const value = String(text || "").trim();
-  if (!value) return;
+  if (!value) return false;
   const store = readHistory();
-  store[kind] = [value, ...store[kind].filter((item) => item !== value)].slice(0, HISTORY_LIMIT);
+  store[kind] = [value, ...store[kind].filter((item) => item !== value)].slice(0, HISTORY_LIMIT[kind]);
   localStorage.setItem(HISTORY_KEY, JSON.stringify(store));
+  return true;
 }
 
 function attachHistory(input, kind, apply) {
@@ -1048,6 +1051,9 @@ attachHistory(find, "find", () => {
   state.findAt = null;
   state.findHit = null;
   jump(true).catch((err) => showError(String(err)));
+});
+$("save-exclude").addEventListener("click", () => {
+  rememberHistory("exclude", exclude.value);
 });
 
 pattern.addEventListener("keydown", (event) => {
