@@ -2,7 +2,7 @@
 ; AppId 必须保持不变，再次安装才会识别为同一程序并覆盖原目录里的文件。
 
 #define MyAppName "LogFilter"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.1.1"
 #define MyAppExeName "logfilter.exe"
 
 [Setup]
@@ -10,7 +10,7 @@ AppId={{7C4E9A21-5B38-4F6D-A1E0-8D2F6C0B93A4}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher=logfilter
-VersionInfoVersion=0.1.0.0
+VersionInfoVersion=0.1.1.0
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes

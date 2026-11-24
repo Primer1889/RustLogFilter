@@ -45,11 +45,32 @@ header, nav, footer {
 header {
   grid-area: header;
   display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border-width: 0 0 1px;
+}
+
+.toolbar {
+  display: flex;
   flex-wrap: wrap;
   gap: 8px 12px;
   align-items: center;
-  padding: 8px 10px;
-  border-width: 0 0 1px;
+}
+
+.exclude-row {
+  display: flex;
+  width: 100%;
+}
+
+.exclude-row .history {
+  flex: 1;
+  min-width: 0;
+}
+
+.exclude-row input[type="text"] {
+  width: 100%;
+  min-width: 0;
 }
 
 label {
