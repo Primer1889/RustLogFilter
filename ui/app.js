@@ -1055,6 +1055,13 @@ attachHistory(find, "find", () => {
 $("save-exclude").addEventListener("click", () => {
   rememberHistory("exclude", exclude.value);
 });
+$("clear-exclude").addEventListener("click", () => {
+  if (!exclude.value) return;
+  exclude.value = "";
+  excludeCount.textContent = "";
+  clearTimeout(excludeTimer);
+  applyExclude().catch((err) => showError(String(err)));
+});
 
 pattern.addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
