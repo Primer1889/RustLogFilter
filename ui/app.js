@@ -1151,7 +1151,7 @@ function attachHistory(input, kind, apply) {
     menu.hidden = true;
   });
   input.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") menu.hidden = true;
+    if (event.key === "Escape" || (kind === "find" && event.key === "Enter")) menu.hidden = true;
   });
 }
 
