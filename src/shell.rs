@@ -73,6 +73,8 @@ struct View {
     shown: u64,
     error: String,
     elapsed_ms: Option<u64>,
+    mapping: bool,
+    highlight: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -123,6 +125,7 @@ struct SearchInput {
     after: u32,
     indent: bool,
     exclude: String,
+    mapping: bool,
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -354,6 +357,9 @@ async fn search(state: tauri::State<'_, Arc<Mutex<Session>>>, input: SearchInput
     } else {
         SearchKind::Literal
     };
+    if input.mapping && is_r8_mapping(&doc) {
+        return Ok(search_mapping(&mut session, &doc, source, &input, kind));
+    }
     let started = Instant::now();
     let built = Matcher::new(&input.pattern, kind, input.case_sensitive, input.invert);
     let (mut rows, matcher, matched, mut error) = match built {
@@ -673,6 +679,10 @@ impl Session {
             shown,
             error,
             elapsed_ms,
+            mapping: active
+                .and_then(|tab| self.doc_of(tab))
+                .is_some_and(|doc| is_r8_mapping(&doc)),
+            highlight: None,
         }
     }
 
@@ -910,6 +920,108 @@ fn remap_line(
     Some(index - removed_before + added)
 }
 
+fn search_mapping(
+    session: &mut Session,
+    doc: &Document,
+    source: Source,
+    input: &SearchInput,
+    kind: SearchKind,
+) -> View {
+    let started = Instant::now();
+    let matcher = match Matcher::new(&input.pattern, kind, input.case_sensitive, false) {
+        Ok(matcher) => matcher,
+        Err(err) => {
+            if let Some(tab) = session.tabs.get_mut(session.active) {
+                tab.error = err.to_string();
+            }
+            return session.view();
+        }
+    };
+    let Some((rows, matched)) = mapping_class_rows(doc, &matcher) else {
+        let mut view = session.view();
+        view.highlight = Some(input.pattern.clone());
+        return view;
+    };
+    let list = RowList::List(rows);
+    let id = session.alloc_id();
+    session.tabs.push(Tab {
+        id,
+        title: input.pattern.clone(),
+        origin: false,
+        source,
+        base: list.clone_list(),
+        rows: list,
+        matcher: Some(matcher),
+        matched,
+        error: String::new(),
+        elapsed_ms: Some(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64),
+    });
+    session.active = session.tabs.len() - 1;
+    session.view()
+}
+
+/// R8 mapping 文件头。只看开头几十行，避免把普通日志误认成映射。
+fn is_r8_mapping(doc: &Document) -> bool {
+    let last = doc.line_count().min(40);
+    let mut compiler = false;
+    let mut id = false;
+    for index in 0..last {
+        let line = doc.line(index);
+        if line.contains("# compiler: R8") {
+            compiler = true;
+        }
+        if line.contains("com.android.tools.r8.mapping") {
+            id = true;
+        }
+    }
+    compiler || id
+}
+
+/// 类映射行没有缩进。`->` 左边是混淆前的原始类名。
+fn class_original(line: &str) -> Option<&str> {
+    let line = line.trim_end();
+    if line.is_empty() || line.starts_with(|ch: char| ch.is_whitespace()) || line.starts_with('#') {
+        return None;
+    }
+    let (left, right) = line.split_once(" -> ")?;
+    if left.is_empty() || !right.ends_with(':') {
+        return None;
+    }
+    Some(left)
+}
+
+/// 原始类名命中时，带上后面的字段、方法和注释，直到下一个类。
+fn mapping_class_rows(doc: &Document, matcher: &Matcher) -> Option<(Vec<Row>, u64)> {
+    let mut rows = Vec::new();
+    let mut matched = 0u64;
+    let mut capturing = false;
+    for index in 0..doc.line_count() {
+        let line = doc.line(index);
+        if let Some(original) = class_original(line.as_ref()) {
+            capturing = matcher.keeps(original);
+            if capturing {
+                matched += 1;
+                rows.push(Row {
+                    index: index as u32,
+                    indent: false,
+                });
+            }
+            continue;
+        }
+        if capturing {
+            rows.push(Row {
+                index: index as u32,
+                indent: false,
+            });
+        }
+    }
+    if matched == 0 {
+        None
+    } else {
+        Some((rows, matched))
+    }
+}
+
 fn exclusion_regex(text: &str) -> Option<String> {
     let mut parts = text.split('|').map(str::trim).filter(|part| !part.is_empty());
     let first = parts.next()?;
@@ -1030,7 +1142,8 @@ fn clip_line(text: &str) -> (String, bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{pick_occurrence, remap_line};
+    use super::{class_original, is_r8_mapping, mapping_class_rows, pick_occurrence, remap_line};
+    use logfilter::{Document, Matcher, SearchKind};
 
     #[test]
     fn find_walks_each_match_and_wraps() {
@@ -1052,5 +1165,36 @@ mod tests {
         assert_eq!(remap_line(1, 0, 2, 1, 0, 0), None);
         assert_eq!(remap_line(2, 1, 0, 2, 0, 0), Some(1));
         assert_eq!(remap_line(1, 1, 0, 2, 0, 0), None);
+    }
+
+    #[test]
+    fn mapping_search_keeps_the_whole_class_when_the_original_name_matches() {
+        let text = "\
+# compiler: R8
+# {\"id\":\"com.android.tools.r8.mapping\",\"version\":\"2.2\"}
+android.support.customtabs.ICustomTabsCallback$Stub$Proxy -> android.support.customtabs.ccacd$ccacd$ccacd:
+# {\"id\":\"sourceFile\",\"fileName\":\"ICustomTabsCallback.java\"}
+    android.os.IBinder mRemote -> cbbcca
+    0:2:void extraCallback(java.lang.String,android.os.Bundle):239:239 -> extraCallback
+other.Class -> a.b:
+    int count -> a
+";
+        let doc = Document::from_bytes(text.as_bytes().to_vec());
+        assert!(is_r8_mapping(&doc));
+        assert_eq!(
+            class_original("android.support.customtabs.ICustomTabsCallback$Stub$Proxy -> android.support.customtabs.ccacd$ccacd$ccacd:"),
+            Some("android.support.customtabs.ICustomTabsCallback$Stub$Proxy")
+        );
+        assert!(class_original("    android.os.IBinder mRemote -> cbbcca").is_none());
+        let matcher = Matcher::new("ICustomTabsCallback", SearchKind::Literal, true, false).unwrap();
+        let (rows, matched) = mapping_class_rows(&doc, &matcher).unwrap();
+        assert_eq!(matched, 1);
+        let lines: Vec<_> = rows.iter().map(|row| doc.line(row.index as usize).into_owned()).collect();
+        assert_eq!(lines[0], "android.support.customtabs.ICustomTabsCallback$Stub$Proxy -> android.support.customtabs.ccacd$ccacd$ccacd:");
+        assert!(lines.iter().any(|line| line.contains("mRemote")));
+        assert!(lines.iter().any(|line| line.contains("extraCallback")));
+        assert!(lines.iter().all(|line| !line.starts_with("other.Class")));
+        let missed = Matcher::new("cbbcca", SearchKind::Literal, true, false).unwrap();
+        assert!(mapping_class_rows(&doc, &missed).is_none());
     }
 }

@@ -19,6 +19,7 @@
       <label class="check"><input id="case" type="checkbox" />区分大小写</label>
       <label class="check"><input id="numbers" type="checkbox" checked />行号</label>
       <label class="check"><input id="indent" type="checkbox" />缩进上下文</label>
+      <button id="mapping-mode" type="button" hidden aria-label="Mapping 已开启" title="当前是 R8 mapping。查找命中原始类名时，把该类的类名、字段、方法和注释整段打开到新标签；匹配不到原始类名时只高亮。"></button>
       </div>
       <label class="exclude-row">排除 <span class="history"><input id="exclude" type="text" placeholder="竖线分开多项" spellcheck="false" /></span> <button id="save-exclude" type="button" title="把当前排除条件记入历史，最多 50 条">保存</button> <button id="clear-exclude" type="button" title="清空当前排除条件，被去掉的行会重新显示">清空</button> <span id="exclude-count"></span></label>
     </header>

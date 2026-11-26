@@ -155,6 +155,18 @@ button, .tab, .add {
 
 button:hover, .tab:hover, .add:hover { background: #3a3d41; }
 
+#mapping-mode {
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border-radius: 50%;
+  background: #22c55e;
+  border-color: #4ade80;
+  box-shadow: none;
+  flex: none;
+}
+#mapping-mode:hover { background: #4ade80; }
+
 .check { user-select: none; }
 
 nav {

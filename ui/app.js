@@ -167,6 +167,7 @@ function applyView(view) {
   scroller.classList.toggle("open", open);
   renderTabs();
   renderStatus();
+  $("mapping-mode").hidden = !view.mapping;
 }
 
 function resetViewPort() {
@@ -514,8 +515,18 @@ async function submitSearch() {
       after: 0,
       indent: indentBox.checked,
       exclude: exclude.value,
+      mapping: !$("mapping-mode").hidden,
     },
   });
+  if (view.highlight) {
+    find.value = view.highlight;
+    applyView(view);
+    state.findAt = null;
+    state.findHit = null;
+    await refreshLines();
+    await jump(true);
+    return;
+  }
   resetViewPort();
   applyView(view);
   await refreshLines();
