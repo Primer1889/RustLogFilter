@@ -9,12 +9,12 @@ set "PATH=%~dp0tools;%PATH%"
 where cargo >nul 2>&1
 if errorlevel 1 goto :no_cargo
 
-echo 正在编译发布版...
-cargo build --release
+echo 正在编译...
+cargo build
 if errorlevel 1 goto :build_failed
 
 echo 正在启动...
-start "" "%~dp0target\release\logfilter.exe"
+start "" "%~dp0target\debug\logfilter.exe"
 goto :done
 
 :no_cargo

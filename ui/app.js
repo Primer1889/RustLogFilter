@@ -42,6 +42,8 @@ const state = {
   composing: false,
   wrap: new Map(),
   goalX: null,
+  gliding: false,
+  glideSpan: null,
 };
 
 let fetchGen = 0;
@@ -245,11 +247,12 @@ async function refreshLines() {
 function paint() {
   canvas.replaceChildren();
   canvas.style.width = "100%";
-  const first = rowIndexAt(scroller.scrollTop);
   const viewRows = Math.max(1, Math.ceil(scroller.clientHeight / ROW));
-  const last = first + viewRows + 4;
+  const first = state.glideSpan ? state.glideSpan[0] : rowIndexAt(scroller.scrollTop);
+  const last = state.glideSpan ? state.glideSpan[1] : first + viewRows + 4;
+  const pad = state.glideSpan ? 0 : 2;
   for (const line of state.lines.values()) {
-    if (line.index < first - 2 || line.index > last) continue;
+    if (line.index < first - pad || line.index > last) continue;
     const row = document.createElement("div");
     row.className = "row" + (line.indent ? " indent" : "");
     row.dataset.index = String(line.index);
@@ -582,7 +585,10 @@ function scheduleFind() {
   }, 120);
 }
 
+let jumpToken = 0;
+
 async function jump(forward) {
+  const token = ++jumpToken;
   const id = activeId();
   if (!id || !find.value) {
     state.findAt = null;
@@ -604,6 +610,7 @@ async function jump(forward) {
     forward,
     inclusive: !continuing,
   });
+  if (token !== jumpToken) return;
   if (!hit) {
     state.findAt = null;
     state.findHit = null;
@@ -616,16 +623,15 @@ async function jump(forward) {
   state.findHit = { row: hit.row, ch: hit.ch, end: hit.end };
   state.findAt = hit.index;
   state.findTotal = hit.total;
-  scroller.scrollTop = rowTop(hit.row);
-  await refreshLines();
-  reveal(hit.row);
-  const box = caretClientRect();
+  renderStatus();
   const stayInFind = document.activeElement === find;
-  if (box) {
-    const host = scroller.getBoundingClientRect();
-    if (box.top < host.top) scroller.scrollTop -= host.top - box.top;
-    else if (box.bottom > host.bottom) scroller.scrollTop += box.bottom - host.bottom;
-  }
+  await glideTo(scrollTopFor(hit.row));
+  if (token !== jumpToken) return;
+  await refreshLines();
+  if (token !== jumpToken) return;
+  const corrected = scrollTopFor(hit.row);
+  if (Math.abs(corrected - scroller.scrollTop) > 12) await glideTo(corrected);
+  if (token !== jumpToken) return;
   if (stayInFind) find.focus();
   else focusEditor();
 }
@@ -749,6 +755,116 @@ function reveal(row) {
   if (top < scroller.scrollTop) scroller.scrollTop = top;
   const viewBottom = scroller.scrollTop + scroller.clientHeight;
   if (bottom > viewBottom) scroller.scrollTop = bottom - scroller.clientHeight;
+}
+
+function scrollTopFor(row) {
+  const top = rowTop(row);
+  const height = lineHeight(row);
+  const view = scroller.clientHeight || 0;
+  const margin = Math.min(96, Math.max(ROW * 2, view * 0.22));
+  const max = Math.max(0, contentHeight() - view);
+  let next = scroller.scrollTop;
+  if (top < next + margin) next = top - margin;
+  else if (top + height > next + view - margin) next = top + height + margin - view;
+  if (Math.abs(next - scroller.scrollTop) > view * 1.2) next = top - (view - height) / 2;
+  return clamp(next, 0, max);
+}
+
+let glideToken = 0;
+
+function clearGlideStyle() {
+  canvas.style.transition = "";
+  canvas.style.transform = "";
+  canvas.style.opacity = "";
+}
+
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function loadSpan(start, limit) {
+  const id = activeId();
+  const gen = ++fetchGen;
+  if (!id) return false;
+  const page = await invoke("lines", {
+    id,
+    start,
+    limit,
+    find: find.value,
+    caseSensitive: caseBox.checked,
+  });
+  if (gen !== fetchGen) return false;
+  state.shown = Number(page.shown);
+  for (const line of page.lines) state.lines.set(line.index, line);
+  return true;
+}
+
+function animateScroll(from, to, token) {
+  const distance = Math.abs(to - from);
+  const duration = Math.min(340, Math.max(140, distance * 0.45));
+  const start = performance.now();
+  return new Promise((resolve) => {
+    const step = (now) => {
+      if (token !== glideToken) {
+        resolve();
+        return;
+      }
+      const t = Math.min(1, (now - start) / duration);
+      const eased = 1 - Math.pow(1 - t, 3);
+      scroller.scrollTop = from + (to - from) * eased;
+      if (t < 1) requestAnimationFrame(step);
+      else resolve();
+    };
+    requestAnimationFrame(step);
+  });
+}
+
+async function glideFar(top, token) {
+  const dir = top > scroller.scrollTop ? 1 : -1;
+  const shift = Math.round(Math.min(88, (scroller.clientHeight || 400) * 0.14));
+  canvas.style.transition = "transform 150ms cubic-bezier(.2,.7,.2,1), opacity 150ms ease";
+  canvas.style.transform = `translateY(${-dir * shift}px)`;
+  canvas.style.opacity = "0.2";
+  await wait(150);
+  if (token !== glideToken) return;
+  canvas.style.transition = "none";
+  scroller.scrollTop = top;
+  canvas.style.transform = `translateY(${dir * shift}px)`;
+  await refreshLines();
+  if (token !== glideToken) return;
+  void canvas.offsetWidth;
+  canvas.style.transition = "transform 200ms cubic-bezier(.2,.7,.2,1), opacity 200ms ease";
+  canvas.style.transform = "translateY(0)";
+  canvas.style.opacity = "1";
+  await wait(200);
+}
+
+async function glideTo(top) {
+  const from = scroller.scrollTop;
+  if (Math.abs(top - from) < 2) return;
+  const token = ++glideToken;
+  clearGlideStyle();
+  state.gliding = true;
+  try {
+    const view = scroller.clientHeight || ROW;
+    const startRow = Math.max(0, rowIndexAt(Math.min(from, top)) - 4);
+    const endRow = rowIndexAt(Math.max(from, top)) + Math.ceil(view / ROW) + 8;
+    if (endRow - startRow <= PAGE) {
+      state.glideSpan = [startRow, endRow];
+      await loadSpan(startRow, endRow - startRow);
+      if (token !== glideToken) return;
+      paint();
+      await animateScroll(from, top, token);
+    } else {
+      await glideFar(top, token);
+    }
+  } finally {
+    if (token === glideToken) {
+      state.gliding = false;
+      state.glideSpan = null;
+      clearGlideStyle();
+    }
+  }
 }
 
 function wordAt(row, ch) {
@@ -1075,6 +1191,12 @@ find.addEventListener("keydown", (event) => {
     jump(!event.shiftKey).catch((err) => showError(String(err)));
   }
 });
+$("find-prev").addEventListener("click", () => {
+  jump(false).catch((err) => showError(String(err)));
+});
+$("find-next").addEventListener("click", () => {
+  jump(true).catch((err) => showError(String(err)));
+});
 exclude.addEventListener("input", () => {
   if (exclude.value) excludeCount.textContent = "…";
   else excludeCount.textContent = "";
@@ -1107,7 +1229,7 @@ window.addEventListener("resize", () => {
 });
 
 scroller.addEventListener("scroll", () => {
-  refreshLines().catch((err) => showError(String(err)));
+  if (!state.gliding) refreshLines().catch((err) => showError(String(err)));
   placeIme();
 });
 scroller.addEventListener("mousedown", (event) => {

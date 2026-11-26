@@ -4,13 +4,16 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>RustLogFilter 0.1.1</title>
+    <style>
+      html, body { background: #1e1e1e; color-scheme: dark; }
+    </style>
     <link rel="stylesheet" href="app.css" />
   </head>
   <body>
     <header>
       <div class="toolbar">
       <label>查找 <span class="history"><input id="pattern" type="text" placeholder="回车过滤" spellcheck="false" /></span></label>
-      <label>高亮 <span class="history"><input id="find" type="text" placeholder="Ctrl+F，回车下一条" spellcheck="false" /></span> <span id="find-count"></span></label>
+      <label>高亮 <span class="history"><input id="find" type="text" placeholder="Ctrl+F，回车下一条" spellcheck="false" /></span> <span id="find-count"></span> <button id="find-prev" type="button" class="jump" title="上一处匹配，到开头后从末尾继续">↑</button> <button id="find-next" type="button" class="jump" title="下一处匹配，到末尾后从头继续">↓</button></label>
       <label class="check"><input id="regex" type="checkbox" />正则</label>
       <label class="check"><input id="invert" type="checkbox" />排除命中行</label>
       <label class="check"><input id="case" type="checkbox" />区分大小写</label>

@@ -19,3 +19,15 @@ tauri = { version = "2", features = [] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+# 日常运行走 dev：依赖不带调试信息，链接会快很多。本包用 1 级优化，改完重编仍然只编改过的部分。
+[profile.dev]
+incremental = true
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+strip = "symbols"

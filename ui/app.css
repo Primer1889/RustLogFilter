@@ -134,6 +134,10 @@ input[type="text"], input[type="number"] {
 
 .history-item:hover { background: #094771; }
 #find-count { color: var(--find); }
+button.jump {
+  padding: 2px 8px;
+  line-height: 1.2;
+}
 #exclude-count { color: var(--muted); }
 input[type="text"] { width: 180px; }
 input[type="number"] { width: 72px; }
