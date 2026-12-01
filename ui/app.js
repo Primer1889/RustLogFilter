@@ -17,6 +17,9 @@ const errorEl = $("error");
 const emptyEl = $("empty");
 const scroller = $("scroller");
 const canvas = $("canvas");
+const overviewEl = $("overview");
+const overviewMarks = $("overview-marks");
+const overviewLens = $("overview-lens");
 const statusEl = $("status");
 const ime = $("ime");
 const caretEl = document.createElement("div");
@@ -39,15 +42,18 @@ const state = {
   findHit: null,
   findPending: false,
   maxWidth: 0,
+  numDigits: 5,
   composing: false,
   wrap: new Map(),
   goalX: null,
   gliding: false,
   glideSpan: null,
+  overviewDrag: null,
 };
 
 let fetchGen = 0;
 let findGen = 0;
+let overviewGen = 0;
 let excludeTimer = 0;
 
 function tauri() {
@@ -240,9 +246,17 @@ async function refreshLines() {
   });
   if (gen !== fetchGen) return;
   state.shown = Number(page.shown);
+  setNumDigits(page.maxNumber);
   state.lines.clear();
   for (const line of page.lines) state.lines.set(line.index, line);
   paint();
+}
+
+function setNumDigits(maxNumber) {
+  const digits = Math.max(1, String(Math.max(0, Number(maxNumber) || 0)).length);
+  if (digits === state.numDigits) return;
+  state.numDigits = digits;
+  document.documentElement.style.setProperty("--num-ch", String(digits));
 }
 
 function paint() {
@@ -261,11 +275,13 @@ function paint() {
     if (numbersBox.checked) {
       const num = document.createElement("span");
       num.className = "num";
-      num.textContent = String(line.number).padStart(5, " ");
+      num.textContent = String(line.number).padStart(state.numDigits, " ");
       row.append(num);
     }
     const text = document.createElement("span");
     text.className = "text";
+    const level = logcatLevel(line.text);
+    if (level) text.classList.add("level-" + level.toLowerCase());
     text.append(...segments(line));
     row.append(text);
     canvas.append(row);
@@ -290,6 +306,79 @@ function paint() {
   canvas.append(caretEl);
   placeIme();
   renderStatus();
+  paintOverviewLens();
+}
+
+// logcat: 12-01 14:47:09.680  4975  5015 W Tag: message
+function logcatLevel(text) {
+  const match = /^(\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+\d+\s+\d+\s+([VDIWEF])\s/.exec(text);
+  return match ? match[2] : null;
+}
+
+function overviewMetrics() {
+  const track = overviewEl.clientHeight || scroller.clientHeight || 0;
+  const view = scroller.clientHeight || 0;
+  const total = Math.max(contentHeight(), 1);
+  const maxScroll = Math.max(0, total - view);
+  const lensH = Math.min(track, Math.max(24, Math.round((view / total) * track)));
+  const lensTop = maxScroll <= 0 ? 0 : Math.round((scroller.scrollTop / maxScroll) * (track - lensH));
+  return { track, view, total, maxScroll, lensH, lensTop };
+}
+
+function paintOverviewLens() {
+  if (overviewEl.hidden) return;
+  const { track, maxScroll, lensH, lensTop } = overviewMetrics();
+  if (track <= 0) return;
+  overviewLens.style.height = lensH + "px";
+  overviewLens.style.top = lensTop + "px";
+  overviewLens.hidden = maxScroll <= 0 && contentHeight() <= scroller.clientHeight;
+}
+
+function scrollOverviewTo(clientY, center) {
+  const rect = overviewEl.getBoundingClientRect();
+  const { track, view, total, maxScroll } = overviewMetrics();
+  if (track <= 0 || maxScroll <= 0) return;
+  const y = clamp(clientY - rect.top, 0, track);
+  const top = center
+    ? (y / track) * total - view / 2
+    : (y / track) * maxScroll;
+  scroller.scrollTop = clamp(top, 0, maxScroll);
+}
+
+async function refreshOverview() {
+  const gen = ++overviewGen;
+  const id = activeId();
+  const height = scroller.clientHeight | 0;
+  if (!id || height <= 0) {
+    overviewEl.hidden = true;
+    return;
+  }
+  const marks = await invoke("overview", { id, slots: height });
+  if (gen !== overviewGen) return;
+  if (!marks) {
+    overviewEl.hidden = true;
+    return;
+  }
+  overviewEl.hidden = false;
+  const styles = getComputedStyle(document.documentElement);
+  const width = Math.max(16, parseFloat(styles.getPropertyValue("--overview-w")) || 56);
+  const dpr = window.devicePixelRatio || 1;
+  overviewMarks.width = Math.max(1, Math.round(width * dpr));
+  overviewMarks.height = Math.max(1, Math.round(height * dpr));
+  overviewEl.style.width = width + "px";
+  overviewEl.style.height = height + "px";
+  const ctx = overviewMarks.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  const warn = styles.getPropertyValue("--warn").trim() || "#dcdcaa";
+  const err = styles.getPropertyValue("--error").trim() || "#f48771";
+  for (let y = 0; y < marks.length; y++) {
+    const ch = marks.charAt(y);
+    if (ch === " ") continue;
+    ctx.fillStyle = ch === "e" ? err : warn;
+    ctx.fillRect(3, y, width - 6, 1);
+  }
+  paintOverviewLens();
 }
 
 function segments(line) {
@@ -458,6 +547,7 @@ async function present(view) {
   state.findHit = null;
   await refreshLines();
   recount();
+  refreshOverview().catch((err) => showError(String(err)));
   focusEditor();
 }
 
@@ -473,6 +563,7 @@ async function pickFile() {
   applyView(view);
   await refreshLines();
   recount();
+  refreshOverview().catch((err) => showError(String(err)));
   focusEditor();
 }
 
@@ -481,6 +572,7 @@ async function blankTab() {
   resetViewPort();
   applyView(view);
   await refreshLines();
+  refreshOverview().catch((err) => showError(String(err)));
   focusEditor();
 }
 
@@ -490,6 +582,7 @@ async function closeTab(id) {
   applyView(view);
   await refreshLines();
   recount();
+  refreshOverview().catch((err) => showError(String(err)));
 }
 
 async function activate(id) {
@@ -499,6 +592,7 @@ async function activate(id) {
   applyView(view);
   await refreshLines();
   recount();
+  refreshOverview().catch((err) => showError(String(err)));
   focusEditor();
 }
 
@@ -524,6 +618,7 @@ async function submitSearch() {
     state.findAt = null;
     state.findHit = null;
     await refreshLines();
+    refreshOverview().catch((err) => showError(String(err)));
     await jump(true);
     return;
   }
@@ -531,6 +626,7 @@ async function submitSearch() {
   applyView(view);
   await refreshLines();
   recount();
+  refreshOverview().catch((err) => showError(String(err)));
   focusEditor();
 }
 
@@ -551,6 +647,7 @@ async function applyExclude() {
   scroller.scrollTop = 0;
   await refreshLines();
   recount();
+  refreshOverview().catch((err) => showError(String(err)));
 }
 
 function scheduleExclude() {
@@ -698,6 +795,7 @@ async function editRange(start, end, insert) {
   state.findAt = null;
   state.findHit = null;
   await refreshLines();
+  refreshOverview().catch((err) => showError(String(err)));
   reveal(state.caret.row);
   focusEditor();
   const point = caretClientRect();
@@ -806,6 +904,7 @@ async function loadSpan(start, limit) {
   });
   if (gen !== fetchGen) return false;
   state.shown = Number(page.shown);
+  setNumDigits(page.maxNumber);
   for (const line of page.lines) state.lines.set(line.index, line);
   return true;
 }
@@ -1237,14 +1336,38 @@ window.addEventListener("resize", () => {
   if (!activeId()) return;
   paint();
   refreshLines().catch((err) => showError(String(err)));
+  refreshOverview().catch((err) => showError(String(err)));
 });
 
 scroller.addEventListener("scroll", () => {
   if (!state.gliding) refreshLines().catch((err) => showError(String(err)));
+  paintOverviewLens();
   placeIme();
 });
+
+overviewEl.addEventListener("mousedown", (event) => {
+  if (!activeId() || overviewEl.hidden) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (event.target === overviewLens) {
+    state.overviewDrag = {
+      startY: event.clientY,
+      startScroll: scroller.scrollTop,
+    };
+    return;
+  }
+  scrollOverviewTo(event.clientY, true);
+});
+
+overviewEl.addEventListener("wheel", (event) => {
+  if (!activeId() || overviewEl.hidden) return;
+  event.preventDefault();
+  scroller.scrollTop += event.deltaY;
+}, { passive: false });
+
 scroller.addEventListener("mousedown", (event) => {
   if (!activeId()) return;
+  if (event.target.closest("#overview")) return;
   event.preventDefault();
   if (event.detail === 3) {
     const row = rowFromEvent(event);
@@ -1265,11 +1388,21 @@ scroller.addEventListener("mousedown", (event) => {
   focusEditor();
 });
 window.addEventListener("mousemove", (event) => {
+  if (state.overviewDrag) {
+    const { track, maxScroll, lensH } = overviewMetrics();
+    if (track > lensH && maxScroll > 0) {
+      const delta = event.clientY - state.overviewDrag.startY;
+      const moved = (delta / (track - lensH)) * maxScroll;
+      scroller.scrollTop = clamp(state.overviewDrag.startScroll + moved, 0, maxScroll);
+    }
+    return;
+  }
   if (!state.drag) return;
   pointerCaret(event, true);
 });
 window.addEventListener("mouseup", () => {
   state.drag = false;
+  state.overviewDrag = null;
 });
 
 ime.addEventListener("compositionstart", () => {
@@ -1328,6 +1461,7 @@ invoke("snapshot")
     if (view.active) {
       await refreshLines();
       recount();
+      refreshOverview().catch((err) => showError(String(err)));
       focusEditor();
     }
   })

@@ -1,10 +1,11 @@
 //! Tauri 窗口。过滤和搜索在 Rust 里完成，页面只拿当前看得见的行。
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use logfilter::{filter_document, Document, FilterOptions, Matcher, Row, SearchKind};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
 
@@ -93,6 +94,8 @@ struct LineDto {
 #[serde(rename_all = "camelCase")]
 struct Page {
     shown: u64,
+    /// 原文最大行号（1-based），用来定行号列宽
+    max_number: u64,
     lines: Vec<LineDto>,
 }
 
@@ -139,6 +142,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             activate,
             snapshot,
             lines,
+            overview,
             search,
             exclude,
             find_count,
@@ -326,8 +330,50 @@ async fn lines(
     }
         Ok(Page {
             shown: shown as u64,
+            max_number: doc.line_count() as u64,
             lines,
         })
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn overview(
+    state: tauri::State<'_, Arc<Mutex<Session>>>,
+    id: u64,
+    slots: u32,
+) -> Result<String, String> {
+    let state = Arc::clone(&state);
+    off_thread(move || {
+        let session = state.lock().expect("session");
+        let tab = session.tab(id).ok_or("标签不存在")?;
+        let doc = session.doc_of(tab).ok_or("没有打开的文本")?;
+        let shown = tab.row_count(&doc);
+        let slots = slots as usize;
+        if shown == 0 || slots == 0 {
+            return Ok(String::new());
+        }
+        let mut out = vec![b' '; slots];
+        for row in 0..shown {
+            let Some((line, _)) = tab.row_at(row) else {
+                continue;
+            };
+            if (line as usize) >= doc.line_count() {
+                continue;
+            }
+            let mark = match logcat_level(doc.line(line as usize).as_ref()) {
+                Some('W') => b'w',
+                Some('E') | Some('F') => b'e',
+                _ => continue,
+            };
+            let slot = (row * slots / shown).min(slots - 1);
+            if mark == b'e' {
+                out[slot] = b'e';
+            } else if out[slot] == b' ' {
+                out[slot] = b'w';
+            }
+        }
+        Ok(String::from_utf8(out).expect("overview marks are ascii"))
     })
     .await?
 }
@@ -1104,6 +1150,17 @@ fn pick_occurrence(
             total,
         })
     })
+}
+
+fn logcat_level(text: &str) -> Option<char> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}\s+\d+\s+\d+\s+([VDIWEF])\s")
+            .expect("logcat level pattern")
+    });
+    re.captures(text)
+        .and_then(|caps| caps.get(1))
+        .and_then(|m| m.as_str().chars().next())
 }
 
 fn find_matcher(find: &str, case_sensitive: bool) -> Option<Matcher> {
